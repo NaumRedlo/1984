@@ -56,7 +56,7 @@ async def status_of(job: Job, lang: str) -> str:
         if stage == "sending":
             return t("farm.sending", lang, title=job.title, worker=worker)
         if stage == "polishing":
-            return t("farm.drawing", lang, title=job.title, worker=worker, share=100, left=_clock(0.0))
+            return t("farm.polishing", lang, title=job.title, worker=worker)
         if total > 0 and stage == "drawing":
             share = min(100, int(done * 100 / total))
             left = float(progress.get("seconds_left") or 0.0)
@@ -69,9 +69,15 @@ async def status_of(job: Job, lang: str) -> str:
 
 HOUSE_SKINS = frozenset({"1984"})
 
-def render_settings(skin: Optional[dict[str, Any]]) -> dict[str, Any]:
+def render_settings(skin: Optional[dict[str, Any]], telegram_id: Optional[int] = None) -> dict[str, Any]:
     house = skin is None or str(skin.get("name") or "").casefold() in HOUSE_SKINS
-    return {**STANDARD, "play": {**STANDARD["play"], "map_sounds": house}}
+    play = {**STANDARD["play"], "map_sounds": house}
+    if telegram_id:
+        hud = skins.hud_for(telegram_id)
+        play["pp_counter"] = hud["pp_counter"]
+        play["strain_graph"] = hud["strain_graph"]
+        play["leaderboard"] = skins.board_for(telegram_id) != "off"
+    return {**STANDARD, "play": play}
 
 def _chat_of(message) -> Optional[int]:
     return getattr(getattr(message, "chat", None), "id", None)
@@ -179,7 +185,7 @@ async def _order(bot: Bot, message: types.Message, person: types.User, fetch, la
         meta = {"player": head.player, "song": song, "version": str((beatmap or {}).get("version") or ""), "map_hash": head.beatmap_md5}
         job = await queue.offer(path, title, beatmap_md5=head.beatmap_md5, beatmapset_id=set_id, skin=skin,
                                 requester=person.id, chat_id=message.chat.id, in_app=in_app, video_meta=meta,
-                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin), followed=True)
+                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin, person.id), followed=True)
         if head.mode == 3:
             await message.reply(t("farm.mania_note", lang))
         status = await message.reply(await status_of(job, lang))

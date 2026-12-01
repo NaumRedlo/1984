@@ -15,9 +15,22 @@ CATALOG = {
     "sts.skin.default": {"en": "Dossier Default", "ru": "Dossier Default"},
     "sts.board.global": {"en": "Global top", "ru": "Глобальный топ"},
     "sts.board.chat": {"en": "Chat top", "ru": "Топ беседы"},
+    "sts.board.off": {"en": "Off", "ru": "Выкл"},
     "sts.board.about": {
         "en": "Leaderboard in the video: <b>{board}</b>\nIf nobody in the chat has played the map, the global top is shown.",
         "ru": "Таблица в видео: <b>{board}</b>\nЕсли в беседе карту ещё никто не играл, покажется глобальный топ.",
+    },
+    "sts.board.about_off": {
+        "en": "Leaderboard in the video: <b>Off</b>",
+        "ru": "Таблица в видео: <b>Выкл</b>",
+    },
+    "sts.hud.pp_counter": {"en": "PP counter", "ru": "Счётчик PP"},
+    "sts.hud.strain_graph": {"en": "Difficulty graph", "ru": "График сложности"},
+    "sts.hud.on": {"en": "on", "ru": "вкл"},
+    "sts.hud.off": {"en": "off", "ru": "выкл"},
+    "sts.hud.about": {
+        "en": "PP counter: <b>{pp}</b> · Difficulty graph: <b>{graph}</b>",
+        "ru": "Счётчик PP: <b>{pp}</b> · График сложности: <b>{graph}</b>",
     },
     "sts.skin.none_here": {"en": "No other skins are on the server yet.", "ru": "Других скинов на сервере пока нет."},
     "sts.skin.saved": {"en": "Saved", "ru": "Сохранено"},

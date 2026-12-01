@@ -114,10 +114,15 @@ def _personal_folder(telegram_id: int) -> str:
 def _choice_path(telegram_id: int) -> str:
     return os.path.join(_personal_folder(telegram_id), "selected.json")
 
-BOARDS = ("global", "chat")
+BOARDS = ("global", "chat", "off")
+HUD_KEYS = ("pp_counter", "strain_graph")
+HUD_DEFAULTS = {"pp_counter": True, "strain_graph": True}
 
 def _board_path(telegram_id: int) -> str:
     return os.path.join(_personal_folder(telegram_id), "board.json")
+
+def _hud_path(telegram_id: int) -> str:
+    return os.path.join(_personal_folder(telegram_id), "hud.json")
 
 def board_for(telegram_id: int) -> str:
     try:
@@ -144,6 +149,47 @@ def choose_board(telegram_id: int, board: str) -> None:
         if os.path.exists(part):
             os.remove(part)
         raise
+
+def hud_for(telegram_id: int) -> dict[str, bool]:
+    try:
+        with open(_hud_path(telegram_id), encoding="utf-8") as source:
+            saved = json.load(source)
+    except (OSError, ValueError, TypeError, SkinError):
+        return dict(HUD_DEFAULTS)
+    if not isinstance(saved, dict):
+        return dict(HUD_DEFAULTS)
+    return {
+        key: bool(saved[key]) if isinstance(saved.get(key), bool) else HUD_DEFAULTS[key]
+        for key in HUD_KEYS
+    }
+
+def set_hud(telegram_id: int, **values: bool) -> dict[str, bool]:
+    import tempfile
+
+    current = hud_for(telegram_id)
+    for key, val in values.items():
+        if key not in HUD_KEYS:
+            raise SkinError("invalid")
+        current[key] = bool(val)
+    root = _personal_folder(telegram_id)
+    os.makedirs(root, exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix=".hud-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as destination:
+            json.dump(current, destination)
+        os.replace(part, _hud_path(telegram_id))
+    except Exception:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+    return current
+
+def toggle_hud(telegram_id: int, key: str) -> bool:
+    if key not in HUD_KEYS:
+        raise SkinError("invalid")
+    current = hud_for(telegram_id)
+    updated = set_hud(telegram_id, **{key: not current[key]})
+    return updated[key]
 
 def _path_for(name: str, telegram_id: Optional[int]) -> Optional[str]:
     if not name or os.path.basename(name) != name or "\\" in name:

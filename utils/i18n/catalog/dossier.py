@@ -156,6 +156,34 @@ CATALOG = {
         "en": "🎬 {title}\nRendering: {share}%, {left} left\nWorker: {worker}",
         "ru": "🎬 {title}\nРендер: {share}%, осталось {left}\nВоркер: «{worker}»",
     },
+    "farm.confirm": {
+        "en": "🎬 Render this replay?\n<code>{file}</code>",
+        "ru": "🎬 Отрендерить этот реплей?\n<code>{file}</code>",
+    },
+    "farm.confirm_yes": {
+        "en": "Yes",
+        "ru": "Да",
+    },
+    "farm.confirm_no": {
+        "en": "No",
+        "ru": "Нет",
+    },
+    "farm.confirm_cancelled": {
+        "en": "Render cancelled.",
+        "ru": "Рендер отменён.",
+    },
+    "farm.confirm_gone": {
+        "en": "This confirmation has expired. Send the replay again if you want to render it.",
+        "ru": "Подтверждение устарело. Отправь реплей ещё раз, если хочешь его отрендерить.",
+    },
+    "farm.confirm_foreign": {
+        "en": "Only the person who sent this replay can confirm or cancel it.",
+        "ru": "Подтвердить или отменить может только тот, кто отправил этот реплей.",
+    },
+    "farm.polishing": {
+        "en": "🎬 {title}\nNormalising audio\nWorker: {worker}",
+        "ru": "🎬 {title}\nОбработка звука\nВоркер: «{worker}»",
+    },
     "farm.sending": {
         "en": "🎬 {title}\nSending\nWorker: {worker}",
         "ru": "🎬 {title}\nОтправка\nВоркер: «{worker}»",

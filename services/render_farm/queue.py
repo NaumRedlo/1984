@@ -334,6 +334,34 @@ class RenderQueue:
         line = await self.waiting(now=now)
         return next((at for at, other in enumerate(line) if other.id == job.id), 0)
 
+    async def upcoming_for(
+        self,
+        only_for: Optional["Serves"] = None,
+        *,
+        limit: int = 3,
+        exclude_md5: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        line = await self.waiting(now=now)
+        seen: set[str] = {exclude_md5.lower()} if exclude_md5 else set()
+        out: list[dict[str, Any]] = []
+        for job in line:
+            if only_for is not None and not job.served_by(only_for):
+                continue
+            md5 = (job.beatmap_md5 or "").strip().lower()
+            if not md5 or md5 in seen:
+                continue
+            seen.add(md5)
+            out.append({
+                "beatmap_md5": md5,
+                "beatmapset_id": job.beatmapset_id,
+            })
+            if len(out) >= limit:
+                break
+        return out
+
     async def open_for(self, requester: int) -> int:
         async with self._factory() as session:
             return await session.scalar(

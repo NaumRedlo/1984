@@ -1,7 +1,18 @@
+import json
+import lzma
 import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
+
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
+SEED_FRAME_TIME = -12345
+
+_MOD_DT = 1 << 6
+_MOD_HT = 1 << 8
+_MOD_NC = 1 << 9
+_MOD_TARGET = 1 << 23
 
 @dataclass
 class Header:
@@ -89,3 +100,113 @@ def _moment(ticks: int) -> Optional[datetime]:
         return datetime(1, 1, 1) + timedelta(microseconds=ticks // 10)
     except OverflowError:
         return None
+
+
+def _decompress(blob: bytes) -> Optional[str]:
+    if not blob or len(blob) > MAX_COMPRESSED_BYTES:
+        return None
+    try:
+        decomp = lzma.LZMADecompressor()
+        raw = decomp.decompress(blob, max_length=MAX_DECOMPRESSED_BYTES + 1)
+    except lzma.LZMAError:
+        return None
+    if len(raw) > MAX_DECOMPRESSED_BYTES:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _clock_rate(mods: int, score_info: Optional[dict[str, Any]] = None) -> float:
+    if isinstance(score_info, dict):
+        items = score_info.get("mods")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                acronym = str(item.get("acronym") or "")
+                if acronym not in ("DT", "NC", "HT", "DC"):
+                    continue
+                settings = item.get("settings")
+                if isinstance(settings, dict):
+                    speed = settings.get("speed_change")
+                    if isinstance(speed, (int, float)) and not isinstance(speed, bool) and speed > 0:
+                        return max(0.25, min(float(speed), 4.0))
+                return 1.5 if acronym in ("DT", "NC") else 0.75
+    if mods & (_MOD_DT | _MOD_NC):
+        return 1.5
+    if mods & _MOD_HT:
+        return 0.75
+    return 1.0
+
+
+def real_duration_seconds(data: bytes) -> Optional[float]:
+    try:
+        read = _Reader(data)
+        read.number("<B")  # mode
+        read.number("<i")  # version
+        beatmap_md5 = read.words()
+        if len(beatmap_md5) != 32 or not all(c in "0123456789abcdefABCDEF" for c in beatmap_md5):
+            return None
+        read.words()  # player
+        read.words()  # replay_md5
+        for _ in range(6):
+            read.number("<H")
+        read.number("<i")  # score
+        read.number("<H")  # combo
+        read.number("<B")  # perfect
+        mods = read.number("<i")
+        read.words()  # life_bar
+        read.number("<q")  # timestamp
+        compressed_len = read.number("<i")
+        if compressed_len <= 0 or compressed_len > MAX_COMPRESSED_BYTES:
+            return None
+        compressed = read.take(compressed_len)
+    except (ValueError, struct.error):
+        return None
+
+    score_info: Optional[dict[str, Any]] = None
+    try:
+        if len(data) - read.at >= 8:
+            read.number("<q")  # online_score_id
+        if (mods & _MOD_TARGET) and len(data) - read.at >= 8:
+            read.number("<d")  # target_practice_accuracy
+        if len(data) - read.at >= 4:
+            info_len = read.number("<i")
+            if 0 < info_len <= len(data) - read.at:
+                info_text = _decompress(read.take(info_len))
+                if info_text:
+                    parsed = json.loads(info_text)
+                    if isinstance(parsed, dict):
+                        score_info = parsed
+    except (ValueError, struct.error, json.JSONDecodeError):
+        pass
+
+    text = _decompress(compressed)
+    if not text:
+        return None
+
+    now_ms = 0
+    first_ms: Optional[int] = None
+    last_ms: Optional[int] = None
+    for chunk in text.split(","):
+        if not chunk:
+            continue
+        sep = chunk.find("|")
+        if sep <= 0:
+            continue
+        try:
+            delta = int(chunk[:sep])
+        except ValueError:
+            continue
+        if delta == SEED_FRAME_TIME:
+            continue
+        now_ms += delta
+        if first_ms is None:
+            first_ms = now_ms
+        last_ms = now_ms
+
+    if first_ms is None or last_ms is None:
+        return None
+    span_ms = last_ms - first_ms
+    if span_ms <= 0:
+        return None
+    return (span_ms / 1000.0) / _clock_rate(mods, score_info)

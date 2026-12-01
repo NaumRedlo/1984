@@ -57,12 +57,15 @@ async def _fresh_scores(osu_api_client, beatmap_id: int, chat_id: int, wait: flo
 
 async def rivals_for(osu_api_client, beatmap: Optional[dict], head: Header, telegram_id: int, chat_id: int,
                      board: Optional[str] = None) -> list[dict[str, Any]]:
+    chosen = board or skins.board_for(telegram_id)
+    if chosen == "off":
+        return []
     beatmap_id = int((beatmap or {}).get("id") or 0)
     if not beatmap_id:
         return []
-    if (board or skins.board_for(telegram_id)) == "chat" and head.mode == 0:
+    if chosen == "chat" and head.mode == 0:
         chat_id = await board_chat(telegram_id, chat_id)
-    if (board or skins.board_for(telegram_id)) == "chat" and chat_id < 0 and head.mode == 0:
+    if chosen == "chat" and chat_id < 0 and head.mode == 0:
         try:
             from services.render_farm import maps
 

@@ -12,7 +12,7 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from config.settings import APP_VIDEO_MOST, RENDER_REPLAY_MOST, RENDER_SPOOL_DIR, RENDER_WORKER_TOKEN, SHARED_REPLAYS_DIR, SHARED_REPLAYS_STORAGE_MOST, TRUSTED_PROXY_HOPS
-from services.render_farm import app_storage, billing, channels, community as gathered, donated, events, invites, pairing, players, presence as attendance, publications, replays, suggestions, skins, videos
+from services.render_farm import app_storage, billing, channels, community as gathered, donated, events, invites, pairing, players, presence as attendance, publications, replays, suggestions, skins, verify, videos
 from services.render_farm.telegram import Absent, Telegram
 from services.render_farm.queue import STANDARD, RenderQueue, Serves, queue as default_queue
 from services.render_farm.roster import Roster, roster as default_roster
@@ -257,7 +257,16 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         bad = await guard(request)
         if bad:
             return bad
-        return web.json_response({"build": "", "agree": True, "reason": "", "waiting": len(await line.waiting()), "most": _max_send_bytes()})
+        waiting = await line.waiting()
+        upcoming = await line.upcoming_for(only_for=await _serves(request, line)) if waiting else []
+        return web.json_response({
+            "build": "",
+            "agree": True,
+            "reason": "",
+            "waiting": len(waiting),
+            "most": _max_send_bytes(),
+            "upcoming": upcoming,
+        })
 
     async def claim(request: web.Request) -> web.Response:
         bad = await guard(request)
@@ -275,11 +284,13 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         wait = said.get("wait")
         wait = min(float(wait), CLAIM_WAIT_MOST) if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0 else 0.0
         until = asyncio.get_running_loop().time() + wait
+        serves = None
         while True:
             if request.transport is None or request.transport.is_closing():
                 return web.Response(status=204)
             arrival = line.arrival()
-            job = await line.claim(key, _worker(request)[:128], rulesets=rulesets, only_for=await _serves(request, line))
+            serves = await _serves(request, line)
+            job = await line.claim(key, _worker(request)[:128], rulesets=rulesets, only_for=serves)
             left = until - asyncio.get_running_loop().time()
             if job is not None or left <= 0:
                 break
@@ -291,6 +302,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.Response(status=204)
         handed = job.handed()
         handed["most"] = APP_VIDEO_MOST if job.video_id is not None or job.in_app else _max_send_bytes()
+        handed["upcoming"] = await line.upcoming_for(only_for=serves, exclude_md5=job.beatmap_md5)
         return web.json_response(handed)
 
     async def job_replay(request: web.Request) -> web.Response:
@@ -344,13 +356,20 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.json_response({"error": "too large", "most": maximum}, status=413)
         except OSError as exc:
             return web.json_response({"error": str(exc)}, status=500)
+        bad_video, probed_s = await asyncio.to_thread(
+            verify.verify_video, path, job.replay_path if job is not None else None
+        )
+        if bad_video is not None:
+            os.unlink(path)
+            reason = "worker returned an invalid video" if bad_video == "not mp4" else bad_video
+            await line.give_back(job_id, key, reason)
+            who.handed_back(key)
+            status = 400 if bad_video == "not mp4" else 422
+            return web.json_response({"error": bad_video}, status=status)
+        meta = _meta(request)
+        if probed_s is not None and probed_s > 0:
+            meta["duration"] = int(round(probed_s))
         if job is not None and (job.video_id is not None or job.in_app):
-            with open(path, "rb") as source:
-                header = source.read(12)
-            if written < 12 or header[4:8] != b"ftyp":
-                os.unlink(path)
-                await line.give_back(job_id, key, "worker returned an invalid video")
-                return web.json_response({"error": "not mp4"}, status=400)
             from db.database import AsyncSessionFactory
             from db.models.player import Player
             from db.models.shared_video import SharedVideo
@@ -375,11 +394,11 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                             await line.give_back(job_id, key, "replay storage is full")
                             return web.json_response({"error": "replay storage is full"}, status=507)
                         owner = invites.Owner(job.requester, player.osu_username, player.id)
-                        meta = dict(job.video_meta or {})
-                        meta.update(_meta(request))
-                        meta["map_hash"] = job.beatmap_md5
-                        meta["settings"] = job.settings or STANDARD
-                        video = await videos.keep_app(session, owner, meta, written, job.skin)
+                        app_meta = dict(job.video_meta or {})
+                        app_meta.update(meta)
+                        app_meta["map_hash"] = job.beatmap_md5
+                        app_meta["settings"] = job.settings or STANDARD
+                        video = await videos.keep_app(session, owner, app_meta, written, job.skin)
                         video.replay_sha256 = replay_key
                         from db.models.shared_video import VideoDelivery
 
@@ -405,7 +424,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 return web.json_response({"error": "not yours"}, status=409)
             who.delivered(key)
             return web.json_response({"ok": True})
-        if not await line.finish(job_id, key, {"path": path, "meta": _meta(request), "bytes": written}):
+        if not await line.finish(job_id, key, {"path": path, "meta": meta, "bytes": written}):
             os.unlink(path)
             return web.json_response({"error": "not yours"}, status=409)
         who.delivered(key)
@@ -440,7 +459,9 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 "mine": worker.key == mine,
                 "progress": (job.progress or {}) if job else None,
             })
-        return web.json_response({"waiting": len(await line.waiting()), "workers": workers})
+        waiting = await line.waiting()
+        upcoming = await line.upcoming_for(only_for=await _serves(request, line)) if waiting else []
+        return web.json_response({"waiting": len(waiting), "workers": workers, "upcoming": upcoming})
 
     async def pair(request: web.Request) -> web.Response:
         try:
