@@ -243,12 +243,14 @@ python -m venv venv && ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python -m bot.main
 ```
 
+To run the app server and the Telegram bot as separate processes (`python -m server.main` and `BOT_ALONE=1 python -m bot.main`), configure `systemd` + `Caddy`, or run `assay-server`, see [docs/running.md](docs/running.md) (and [deploy/](deploy/)).
+
 Four environment variables are required, and the bot refuses to start without
 them rather than failing later: `TELEGRAM_BOT_TOKEN`, `OSU_CLIENT_ID`,
-`OSU_CLIENT_SECRET`, `OAUTH_ENCRYPTION_KEY`. A `.env` beside the project is
-read automatically. Everything else has a default — see
-[config/settings.py](config/settings.py), which documents each one where it is
-defined.
+`OSU_CLIENT_SECRET`, `OAUTH_ENCRYPTION_KEY` (the standalone server does not need
+`TELEGRAM_BOT_TOKEN`). A `.env` beside the project is read automatically.
+Everything else has a default — see [config/settings.py](config/settings.py),
+which documents each one where it is defined.
 
 ### Tests
 
