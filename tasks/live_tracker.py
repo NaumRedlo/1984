@@ -12,12 +12,14 @@ from utils.logger import get_logger
 
 logger = get_logger("tasks.live_tracker")
 
-TICK_SECONDS = 20.0
-EACH_SECONDS = 180.0
-ROUND_MOST = 10
+TICK_SECONDS = 10.0
+EACH_SECONDS = 120.0
+HOT_SECONDS = 30.0
+HOT_WINDOW = 900.0
+ROUND_MOST = 18
 RECENT_LIMIT = 20
 NUDGE_AFTER = (5.0, 30.0)
-CONCURRENT = 3
+CONCURRENT = 4
 
 
 class LiveTracker:
@@ -28,6 +30,7 @@ class LiveTracker:
         self.clock = clock
         self.asked: dict[int, float] = {}
         self.nudged: dict[int, list[float]] = {}
+        self.hot: dict[int, float] = {}
         self.told_at = clock()
         self.caught_since = 0
         self.rounds_since = 0
@@ -49,12 +52,21 @@ class LiveTracker:
                 self.nudged[osu_user_id] = [at for at in times if at > now]
             if not self.nudged.get(osu_user_id):
                 self.nudged.pop(osu_user_id, None)
+        for osu_user_id, seen_at in list(self.hot.items()):
+            if osu_user_id not in allowed or now - seen_at > HOT_WINDOW:
+                self.hot.pop(osu_user_id, None)
+        hot_waiting = sorted(
+            (osu_user_id for osu_user_id in self.hot
+             if osu_user_id in allowed and osu_user_id not in picked and now - self.asked.get(osu_user_id, float("-inf")) >= HOT_SECONDS),
+            key=lambda osu_user_id: self.asked.get(osu_user_id, float("-inf")),
+        )
+        seen_picked = set(picked) | set(hot_waiting)
         waiting = sorted(
-            (osu_user_id for osu_user_id in set(known) if osu_user_id not in picked and now - self.asked.get(osu_user_id, float("-inf")) >= EACH_SECONDS),
+            (osu_user_id for osu_user_id in allowed if osu_user_id not in seen_picked and now - self.asked.get(osu_user_id, float("-inf")) >= EACH_SECONDS),
             key=lambda osu_user_id: self.asked.get(osu_user_id, float("-inf")),
         )
         room = max(0, ROUND_MOST - len(picked))
-        return picked + waiting[:room]
+        return picked + (hot_waiting + waiting)[:room]
 
     async def known(self) -> list[int]:
         from db.database import AsyncSessionFactory
@@ -102,7 +114,19 @@ class LiveTracker:
                 plays = [play_from_score(score) for score in fresh]
                 synced += await self.api_client.sync_user_map_attempts(user, session, fresh)
                 await evaluate_recent_plays(user, plays, session)
+            if synced > 0:
+                from utils.timeutils import utcnow
+
+                now_utc = utcnow()
+                for user in users:
+                    user.last_seen_at = now_utc
             await session.commit()
+        if synced > 0:
+            self.hot[osu_user_id] = self.clock()
+            from services.render_farm import community, events
+
+            community.forget_gathered()
+            await events.hub.tell(None, "live")
         return synced
 
     async def round(self) -> int:

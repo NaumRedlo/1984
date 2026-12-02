@@ -109,13 +109,27 @@ def _keep(session, user) -> None:
             if getattr(sibling, name) != getattr(user, name):
                 setattr(sibling, name, getattr(user, name))
 
+def _keep_player(session, player) -> None:
+    if player.id is None:
+        return
+    state = inspect(player)
+    changed = [name for name in PERSONAL if state.attrs[name].history.has_changes()]
+    if not changed:
+        return
+    siblings = session.execute(select(User).where(User.player_id == player.id)).scalars().all()
+    for sibling in siblings:
+        for name in changed:
+            if getattr(sibling, name) != getattr(player, name):
+                setattr(sibling, name, getattr(player, name))
+
 @event.listens_for(Session, "before_flush")
 def sync_players(session, _context, _instances) -> None:
     if not _on:
         return
     users = [found for found in (*session.new, *session.dirty) if isinstance(found, User)]
+    players = [found for found in session.dirty if isinstance(found, Player)]
     gone = [found for found in session.deleted if isinstance(found, User)]
-    if not users and not gone:
+    if not users and not players and not gone:
         return
     with session.no_autoflush:
         for user in gone:
@@ -123,3 +137,5 @@ def sync_players(session, _context, _instances) -> None:
                 session.execute(delete(ChatMember).where(ChatMember.user_id == user.id))
         for user in users:
             _keep(session, user)
+        for player in players:
+            _keep_player(session, player)

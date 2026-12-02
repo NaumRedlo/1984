@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 
+from db.models.player import Player
+from db.models.player_snapshot import PlayerSnapshot
 from db.models.user import User
 from db.models.leaderboard_snapshot import LeaderboardSnapshot
 from services.leaderboard.periods import current_period_key, previous_period_key
@@ -19,6 +21,71 @@ _ANCHOR_FIELDS = (
 def anchor_values(user: User) -> dict:
     return {f: getattr(user, f, None) for f in _ANCHOR_FIELDS}
 
+def day_period_key(now=None) -> str:
+    moment = now or utcnow()
+    return moment.date().isoformat()
+
+async def capture_player_snapshot(session, player: Player, *, now=None) -> bool:
+    if player is None or player.id is None:
+        return False
+    if player.player_pp is None and player.global_rank is None and player.play_count is None:
+        return False
+    moment = now or utcnow()
+    key = day_period_key(moment)
+    existing = (await session.execute(
+        select(PlayerSnapshot.id).where(
+            PlayerSnapshot.player_id == player.id,
+            PlayerSnapshot.period_key == key,
+        )
+    )).first()
+    if existing is not None:
+        return False
+    session.add(PlayerSnapshot(
+        player_id=player.id,
+        period_key=key,
+        captured_at=moment,
+        global_rank=player.global_rank,
+        **anchor_values(player),
+    ))
+    return True
+
+async def ensure_player_snapshots(session, *, now=None) -> int:
+    from services.dossier_accounts import authenticated_player
+    from services.render_farm import invites
+
+    moment = now or utcnow()
+    key = day_period_key(moment)
+    linked = invites.linked_players()
+    eligibility = [exists().where(User.player_id == Player.id), authenticated_player()]
+    if linked:
+        eligibility.append(Player.id.in_(linked))
+    players = (await session.execute(
+        select(Player).where(
+            Player.osu_user_id.isnot(None),
+            or_(*eligibility),
+            or_(Player.player_pp.isnot(None), Player.global_rank.isnot(None), Player.play_count.isnot(None)),
+        )
+    )).scalars().all()
+    if not players:
+        return 0
+    have = {
+        pid for (pid,) in (await session.execute(
+            select(PlayerSnapshot.player_id).where(PlayerSnapshot.period_key == key)
+        )).all()
+    }
+    missing = [p for p in players if p.id not in have]
+    if not missing:
+        return 0
+    for p in missing:
+        session.add(PlayerSnapshot(
+            player_id=p.id,
+            period_key=key,
+            captured_at=moment,
+            global_rank=p.global_rank,
+            **anchor_values(p),
+        ))
+    return len(missing)
+
 async def _tenants_with_players(session) -> list[int]:
     rows = await session.execute(
         select(User.chat_id).where(User.osu_user_id.isnot(None)).distinct()
@@ -30,10 +97,14 @@ async def ensure_period_snapshot(session, *, now=None) -> int:
     created = 0
     for chat_id in await _tenants_with_players(session):
         created += await ensure_tenant_snapshot(session, chat_id, period=period)
-    if created:
+    created_players = await ensure_player_snapshots(session, now=now)
+    if created or created_players:
         await session.commit()
-        logger.info(f"Leaderboard snapshot {period}: captured {created} rows")
-    return created
+        if created:
+            logger.info(f"Leaderboard snapshot {period}: captured {created} rows")
+        if created_players:
+            logger.info(f"Player snapshot {day_period_key(now)}: captured {created_players} rows")
+    return created + created_players
 
 async def ensure_tenant_snapshot(session, chat_id: int, *, period: str | None = None,
                                  now=None) -> int:

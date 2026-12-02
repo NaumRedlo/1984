@@ -15,7 +15,7 @@ from services.refresh.policy import BACKGROUND_THRESHOLD, STATS_SWEEP_THRESHOLD
 from services.refresh.prepared import PreparedProfile
 from services.refresh.runtime import background_request
 from services.leaderboard import modes as mode_boards
-from services.leaderboard.snapshots import ensure_period_snapshot
+from services.leaderboard.snapshots import capture_player_snapshot, ensure_period_snapshot
 from utils.logger import get_logger
 from utils.timeutils import utcnow
 
@@ -235,6 +235,10 @@ class ProfileUpdater:
                     return "superseded"
                 if not await apply_refresh(current, session, prepared, mode, oauth_token=""):
                     return "failed"
+                if any(o.player_id == current.id or (o.telegram_id and o.telegram_id == current.telegram_id)
+                       for o in presence.present()):
+                    current.last_seen_at = utcnow()
+                await capture_player_snapshot(session, current)
                 rows = (await session.scalars(select(User).where(User.player_id == player_id))).all()
                 for user in rows:
                     for kind in ("avatar", "cover"):

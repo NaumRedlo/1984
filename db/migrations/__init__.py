@@ -53,6 +53,7 @@ from db.migrations.add_duel_batches import run_duel_batches_migration
 from db.migrations.add_duel_review_tiers import run_duel_review_tiers_migration
 from db.migrations.add_duel_map_tags import run_duel_map_tags_migration
 from db.migrations.add_teams import run_teams_migration
+from db.migrations.add_player_snapshots import run_player_snapshots_migration
 
 async def run_all_migrations(engine) -> None:
     if engine.dialect.name == "sqlite":
@@ -67,6 +68,7 @@ async def run_all_migrations(engine) -> None:
     await run_duel_review_tiers_migration(engine)
     await run_duel_map_tags_migration(engine)
     await run_teams_migration(engine)
+    await run_player_snapshots_migration(engine)
     await run_drop_old_chat_data_migration(engine)
 
 async def _sqlite_history(engine) -> None:

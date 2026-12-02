@@ -608,9 +608,18 @@ def build_titles_summary(progress_list: List[Dict]) -> Dict:
     }
 
 async def calc_title_rarity(title_code: str, session) -> float:
-    total_stmt = (
-        select(func.count(func.distinct(User.player_id)))
-        .where(User.osu_user_id.isnot(None), User.player_id.isnot(None))
+    from sqlalchemy import exists
+    from db.models.player import Player
+    from services.dossier_accounts import authenticated_player
+    from services.render_farm import invites
+
+    linked = invites.linked_players()
+    eligibility = [exists().where(User.player_id == Player.id), authenticated_player()]
+    if linked:
+        eligibility.append(Player.id.in_(linked))
+    total_stmt = select(func.count(Player.id)).where(
+        Player.osu_user_id.isnot(None),
+        or_(*eligibility),
     )
     total = (await session.execute(total_stmt)).scalar() or 0
     if total == 0:

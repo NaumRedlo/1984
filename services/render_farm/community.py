@@ -5,11 +5,13 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 
 from db.models.best_score import UserBestScore
 from db.models.leaderboard_snapshot import LeaderboardSnapshot
 from db.models.map_attempt import UserMapAttempt
+from db.models.player import Player
+from db.models.player_snapshot import PlayerSnapshot
 from db.models.title_progress import UserTitleProgress
 from db.models.user import User
 from services.leaderboard.deltas import DELTA_CATEGORIES, absolute_for, delta_for
@@ -271,7 +273,7 @@ GATHERED_KEEP = 30.0
 _gathered_cache = TTLCache(maxsize=200, ttl=GATHERED_KEEP)
 OWN_KEEP = 30.0
 _own_cache = TTLCache(maxsize=2000, ttl=OWN_KEEP)
-_gathering: dict[int, asyncio.Lock] = {}
+_gathering: dict[Any, asyncio.Lock] = {}
 
 def forget_gathered() -> None:
     _gathered_cache.clear()
@@ -289,6 +291,202 @@ async def gather_shared(session, chat_id: int, viewer: int) -> dict[str, Any]:
     body, owners = kept
     return {**body, "people": [{**card, "you": owners.get(card["id"]) == viewer} for card in body["people"]]}
 
+class _ServerRow:
+    chat_id = None
+
+    def __init__(self, player: Player) -> None:
+        self._player = player
+        self.id = -int(player.id)
+
+    @property
+    def player_id(self) -> int:
+        return self._player.id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._player, name, None)
+
+def _freshest_row(rows: list) -> Any:
+    return max(rows, key=lambda row: (naive(row.last_api_update) or datetime.min, row.id))
+
+async def _gather_server(session, now: Optional[datetime], chat_id: Optional[int] = None) -> tuple[dict[str, Any], dict[int, tuple[Optional[int], int]]]:
+    from services.dossier_accounts import authenticated_player
+    from services.render_farm import invites
+
+    given = now is not None
+    now = naive(now) or utcnow()
+    period = current_period_key(now)
+    linked = invites.linked_players()
+    eligibility = [exists().where(User.player_id == Player.id), authenticated_player()]
+    if linked:
+        eligibility.append(Player.id.in_(linked))
+    all_players = (await session.execute(
+        select(Player).where(Player.osu_user_id.isnot(None), or_(*eligibility))
+    )).scalars().all()
+    if not all_players:
+        return {
+            "chat": chat_id,
+            "week": week_number(period),
+            "week_began": stamp(period_start_utc(period)),
+            "collecting": False,
+            "people": [],
+            "live": [],
+            "happened": [],
+            "titles": titles_catalogue(),
+            "title_holders": await (title_holders(session) if given else held_titles(session)),
+            "at": stamp(now),
+        }, {}
+
+    player_map = {p.id: p for p in all_players}
+    user_rows = (await session.execute(
+        select(User).where(User.player_id.in_(list(player_map)), User.osu_user_id.isnot(None))
+    )).scalars().all()
+    grouped: dict[int, list] = {}
+    chat_users: list[User] = []
+    chat_by_player: dict[int, User] = {}
+    for u in user_rows:
+        grouped.setdefault(u.player_id, []).append(u)
+        if chat_id is not None and u.chat_id == chat_id:
+            chat_users.append(u)
+            chat_by_player[u.player_id] = u
+
+    anchors = {
+        s.user_id: s for s in (await session.execute(
+            select(LeaderboardSnapshot).where(
+                LeaderboardSnapshot.tenant_chat_id == chat_id,
+                LeaderboardSnapshot.period_key == period,
+            )
+        )).scalars().all()
+    } if chat_id is not None and chat_users else {}
+    moved_chat, gained_chat = _movement(chat_users, anchors) if chat_users else ({}, {})
+
+    chosen_rows = []
+    outside_ids: set[int] = set()
+    for pid, p in player_map.items():
+        if pid in chat_by_player:
+            chosen_rows.append(chat_by_player[pid])
+        else:
+            rows = grouped.get(pid)
+            chosen = _freshest_row(rows) if rows else _ServerRow(p)
+            chosen_rows.append(chosen)
+            outside_ids.add(chosen.id)
+
+    by_id = {u.id: u for u in chosen_rows}
+    row_of = {u.player_id: u.id for u in chosen_rows}
+    players = list(row_of)
+
+    unlocked: dict[int, list] = {u.id: [] for u in chosen_rows}
+    for row in (await session.execute(
+        select(UserTitleProgress).where(UserTitleProgress.player_id.in_(players), UserTitleProgress.unlocked.is_(True))
+    )).scalars().all():
+        if row.title_code in TITLE_REGISTRY:
+            unlocked[row_of[row.player_id]].append(row)
+
+    best: dict[int, list] = {u.id: [] for u in chosen_rows}
+    for row in (await session.execute(
+        select(UserBestScore).where(UserBestScore.player_id.in_(players)).order_by(UserBestScore.player_id, UserBestScore.pp.desc())
+    )).scalars().all():
+        best[row_of[row.player_id]].append(row)
+
+    people = []
+    for u in chosen_rows:
+        outside = u.id in outside_ids
+        card = person(
+            u,
+            titles=[row.title_code for row in unlocked[u.id]],
+            top=[_play(row) for row in best[u.id][:TOP]],
+            moved=moved_chat.get(u.id, [0] * len(DELTA_CATEGORIES)),
+            gained=gained_chat.get(u.id, [0.0] * len(DELTA_CATEGORIES)),
+            was=_was(anchors.get(u.id)) if not outside else None,
+            you=False,
+        )
+        card["earned"] = {row.title_code: stamp(row.unlocked_at) for row in unlocked[u.id] if row.unlocked_at}
+        card["outside"] = outside
+        people.append(card)
+    people.sort(key=lambda p: p["pp"], reverse=True)
+
+    live = []
+    attempts = (await session.execute(
+        select(UserMapAttempt)
+        .where(UserMapAttempt.player_id.in_(players), UserMapAttempt.played_at >= now - LIVE_FOR)
+        .order_by(UserMapAttempt.played_at.desc())
+        .limit(LIVE)
+    )).scalars().all()
+    for row in attempts:
+        live.append({"who": row_of[row.player_id], "passed": row.passed is not False, **_play(row, when=row.played_at)})
+    from services.render_farm import witnessed
+
+    for row in await witnessed.unconfirmed(session, players, attempts, most=LIVE, now=now):
+        live.append({"who": row_of[row.player_id], "passed": bool(row.passed), **witnessed.said(row)})
+    live.sort(key=lambda play: play["at"] or 0, reverse=True)
+    del live[LIVE:]
+
+    happened = []
+    since = now - HAPPENED
+    for uid, rows in best.items():
+        baseline = naive(getattr(by_id[uid], "best_scores_baseline_at", None))
+        if baseline is None:
+            continue
+        for place, row in enumerate(rows, 1):
+            made = naive(row.created_at)
+            if made and made >= since and made > baseline + BASELINE_GRACE:
+                happened.append({"who": uid, "kind": "top_play", "place": place, "at": stamp(row.created_at), "play": _play(row)})
+    for uid, rows in unlocked.items():
+        for row in rows:
+            opened = naive(row.unlocked_at)
+            if opened and opened >= since and row.title_code != "registered":
+                happened.append({"who": uid, "kind": "title", "title": row.title_code, "at": stamp(row.unlocked_at)})
+    week_began = stamp(period_start_utc(period))
+    chat_cards = [p for p in people if not p["outside"]]
+    for p in chat_cards:
+        climbed = p["moved"][0]
+        if climbed > 0:
+            place = 1 + sum(1 for other in chat_cards if other["pp"] > p["pp"])
+            happened.append({"who": p["id"], "kind": "climb", "board": DELTA_CATEGORIES[0], "from": place + climbed, "to": place, "at": week_began})
+    happened.sort(key=lambda h: h["at"] or 0, reverse=True)
+
+    body = {
+        "chat": chat_id,
+        "week": week_number(period),
+        "week_began": week_began,
+        "collecting": bool(chat_id is not None and chat_users and not anchors),
+        "people": people,
+        "live": live,
+        "happened": happened[:60],
+        "titles": titles_catalogue(),
+        "title_holders": await (title_holders(session) if given else held_titles(session)),
+        "at": stamp(now),
+    }
+    owners = {u.id: (player_map[u.player_id].telegram_id, u.player_id) for u in chosen_rows}
+    return body, owners
+
+async def gather_server(session, viewer: int, me: Optional[int] = None, *, now: Optional[datetime] = None, chat_id: Optional[int] = None) -> dict[str, Any]:
+    body, owners = await _gather_server(session, now, chat_id=chat_id)
+    return {
+        **body,
+        "people": [
+            {**card, "you": (owners.get(card["id"], (None, None))[1] == me if me is not None else False) or (bool(viewer) and owners.get(card["id"], (None, None))[0] == viewer)}
+            for card in body["people"]
+        ],
+    }
+
+async def gather_server_shared(session, viewer: int, me: Optional[int] = None, *, chat_id: Optional[int] = None) -> dict[str, Any]:
+    key = ("server", chat_id)
+    kept = _gathered_cache.get(key)
+    if kept is None:
+        async with _gathering.setdefault(key, asyncio.Lock()):
+            kept = _gathered_cache.get(key)
+            if kept is None:
+                kept = await _gather_server(session, None, chat_id=chat_id)
+                _gathered_cache[key] = kept
+    body, owners = kept
+    return {
+        **body,
+        "people": [
+            {**card, "you": (owners.get(card["id"], (None, None))[1] == me if me is not None else False) or (bool(viewer) and owners.get(card["id"], (None, None))[0] == viewer)}
+            for card in body["people"]
+        ],
+    }
+
 HOLDERS_KEEP = 60.0
 _holders_cache = TTLCache(maxsize=1, ttl=HOLDERS_KEEP)
 
@@ -303,9 +501,16 @@ async def held_titles(session) -> dict[str, Any]:
     return kept
 
 async def title_holders(session) -> dict[str, Any]:
+    from services.dossier_accounts import authenticated_player
+    from services.render_farm import invites
+
+    linked = invites.linked_players()
+    eligibility = [exists().where(User.player_id == Player.id), authenticated_player()]
+    if linked:
+        eligibility.append(Player.id.in_(linked))
     everyone = {
         player_id for (player_id,) in (await session.execute(
-            select(User.player_id).where(User.osu_user_id.isnot(None), User.player_id.isnot(None))
+            select(Player.id).where(Player.osu_user_id.isnot(None), or_(*eligibility))
         )).all()
     }
     held: dict[str, set] = {}
@@ -330,22 +535,33 @@ NOT_REGISTERED = "not registered"
 NOT_UNLOCKED = "not unlocked"
 
 async def wear(session, viewer: int, chat_id: Optional[int], code: Optional[str], *, player_id: Optional[int] = None) -> str:
-    mine = await chosen(session, viewer, chat_id)
+    mine = await chosen(session, viewer, chat_id) if viewer else None
     if mine is None and player_id is not None:
-        from db.models.player import Player
-
         mine = await session.get(Player, player_id)
     if mine is None:
         return NOT_REGISTERED
+    pid = mine.player_id
     if code is not None:
         unlocked = set((await session.execute(
-            select(UserTitleProgress.title_code).where(UserTitleProgress.player_id == mine.player_id, UserTitleProgress.unlocked.is_(True))
+            select(UserTitleProgress.title_code).where(UserTitleProgress.player_id == pid, UserTitleProgress.unlocked.is_(True))
         )).scalars().all())
         if code not in unlocked or code not in TITLE_REGISTRY:
             return NOT_UNLOCKED
     mine.active_title_code = code
+    if pid is not None:
+        player_row = mine if isinstance(mine, Player) else await session.get(Player, pid)
+        if player_row is not None:
+            player_row.active_title_code = code
+        linked_users = (await session.execute(
+            select(User).where(User.player_id == pid)
+        )).scalars().all()
+        for linked_user in linked_users:
+            linked_user.active_title_code = code
     await session.commit()
     forget_gathered()
+    from services.render_farm import players as roster_players
+
+    roster_players.forget_everyone()
     return WORN
 
 async def own(session, viewer: int, chat_id: Optional[int] = None, *, now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
@@ -441,15 +657,44 @@ async def _profile(session, mine, *, you: bool, now: Optional[datetime] = None) 
         select(LeaderboardSnapshot)
         .where(LeaderboardSnapshot.user_id == mine.id)
         .order_by(LeaderboardSnapshot.captured_at)
-    )).scalars().all()
-    body["history"] = [{
-        "week": s.period_key,
-        "at": stamp(s.captured_at),
-        "pp": float(s.player_pp or 0.0),
-        "accuracy": float(s.accuracy or 0.0),
-        "plays": int(s.play_count or 0),
-        "hours": int((s.play_time or 0) // 3600),
-    } for s in weeks[-26:]]
+    )).scalars().all() if getattr(mine, "id", 0) else []
+    player_snaps = (await session.execute(
+        select(PlayerSnapshot)
+        .where(PlayerSnapshot.player_id == mine.player_id)
+        .order_by(PlayerSnapshot.captured_at)
+    )).scalars().all() if mine.player_id is not None else []
+    history_by_day: dict[str, dict[str, Any]] = {}
+    for s in weeks[-26:]:
+        day_key = naive(s.captured_at).date().isoformat() if s.captured_at else s.period_key
+        history_by_day[day_key] = {
+            "week": s.period_key,
+            "at": stamp(s.captured_at),
+            "pp": float(s.player_pp or 0.0),
+            "accuracy": float(s.accuracy or 0.0),
+            "plays": int(s.play_count or 0),
+            "hours": int((s.play_time or 0) // 3600),
+            "rank": 0,
+            "country_rank": 0,
+        }
+    for s in player_snaps[-90:]:
+        day_key = naive(s.captured_at).date().isoformat() if s.captured_at else s.period_key
+        if day_key in history_by_day:
+            if s.global_rank and not history_by_day[day_key].get("rank"):
+                history_by_day[day_key]["rank"] = int(s.global_rank)
+            if s.country_rank and not history_by_day[day_key].get("country_rank"):
+                history_by_day[day_key]["country_rank"] = int(s.country_rank)
+        else:
+            history_by_day[day_key] = {
+                "week": s.period_key,
+                "at": stamp(s.captured_at),
+                "pp": float(s.player_pp or 0.0),
+                "accuracy": float(s.accuracy or 0.0),
+                "plays": int(s.play_count or 0),
+                "hours": int((s.play_time or 0) // 3600),
+                "rank": int(s.global_rank or 0),
+                "country_rank": int(s.country_rank or 0),
+            }
+    body["history"] = sorted(history_by_day.values(), key=lambda point: point["at"] or 0)[-90:]
     since = (now or utcnow()) - timedelta(days=ACTIVITY_DAYS)
     played = (await session.execute(
         select(UserMapAttempt.played_at)

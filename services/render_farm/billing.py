@@ -56,6 +56,30 @@ _shared: Catalogue | None = None
 
 CREATORS = (17_397_924,)
 CREATOR_MARK = {"rank": 2, "stage": 4}
+TIER_NAMES_EN = {
+    "сторонник": "Supporter",
+    "делегат": "Delegate",
+    "комиссар": "Commissar",
+    "советник": "Counselor",
+    "член президиума": "Presidium Member",
+}
+TIER_NAMES_RU = {en.lower(): ru for ru, en in (
+    ("Сторонник", "Supporter"),
+    ("Делегат", "Delegate"),
+    ("Комиссар", "Commissar"),
+    ("Советник", "Counselor"),
+    ("Член Президиума", "Presidium Member"),
+)}
+
+
+def tier_name(name: str, lang: str = "ru") -> str:
+    clean = (name or "").strip()
+    if not clean:
+        return ""
+    low = clean.lower()
+    if (lang or "ru").lower().startswith("en"):
+        return TIER_NAMES_EN.get(low, clean)
+    return TIER_NAMES_RU.get(low, clean)
 
 
 def shared_catalogue() -> Catalogue:
@@ -292,7 +316,22 @@ def routes(guard, who, catalogue=None, provider=None):
         except ValueError:
             return web.json_response({"error": "invalid players"}, status=400)
         shown = await subscriptions.badges(wanted, await listed())
-        return web.json_response({"badges": {str(player): badge for player, badge in shown.items()}}, headers=NO_STORE)
+        osu_by_player: dict[int, int | None] = {}
+        if wanted:
+            from sqlalchemy import select
+            from db.models.player import Player
+
+            async with AsyncSessionFactory() as session:
+                rows = (await session.execute(select(Player.id, Player.osu_user_id).where(Player.id.in_(wanted)))).all()
+            osu_by_player = {int(pid): int(osu_id) if osu_id else None for pid, osu_id in rows}
+        tints = await title_palettes_of(osu_by_player) if osu_by_player else {}
+        return web.json_response(
+            {
+                "badges": {str(player): badge for player, badge in shown.items()},
+                "title_tints": {str(player): palette for player, palette in tints.items()},
+            },
+            headers=NO_STORE,
+        )
 
     async def checkout(request):
         player_id, denied = await account(request)

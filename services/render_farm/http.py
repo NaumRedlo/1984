@@ -687,17 +687,24 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         owner = await _who(request)
         if owner is None:
             return web.json_response({"error": "no one"}, status=404)
-        chat_id, allowed = await _group_for(owner.telegram_id, request.query.get("chat", ""))
+        scope = request.query.get("scope", "").strip().lower()
+        chat_id, allowed = await _group_for(owner.telegram_id, request.query.get("chat", "")) if owner.telegram_id else (None, True)
         if not allowed:
             return web.json_response({"error": "not your chat"}, status=403)
 
         from db.database import AsyncSessionFactory
 
         async with AsyncSessionFactory() as session:
-            body = await gathered.gather_shared(session, chat_id, owner.telegram_id) if chat_id is not None else {
-                "chat": None, "week": 0, "people": [], "live": [], "happened": [], "titles": gathered.titles_catalogue(), "at": None,
-            }
-            body["me"] = await gathered.own_kept(session, owner.telegram_id, chat_id)
+            if scope == "server":
+                body = await gathered.gather_server_shared(session, owner.telegram_id, owner.player_id, chat_id=chat_id)
+            elif chat_id is not None:
+                body = await gathered.gather_shared(session, chat_id, owner.telegram_id)
+            else:
+                body = {
+                    "chat": None, "week": 0, "people": [], "live": [], "happened": [],
+                    "titles": gathered.titles_catalogue(), "title_holders": await gathered.held_titles(session), "at": None,
+                }
+            body["me"] = await gathered.own_kept(session, owner.telegram_id, chat_id) if owner.telegram_id else None
             if body["me"] is None and owner.player_id is not None:
                 body["me"] = await players.one(session, owner.player_id, owner.telegram_id, me=owner.player_id)
         body["group"] = ""
@@ -841,18 +848,21 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.json_response({"error": "osu! is not reachable"}, status=503)
         said = request.query.get("chat", "")
         chat_id: Optional[int] = int(said) if said.lstrip("-").isdigit() else None
-        key = (owner.telegram_id, chat_id)
+        card_owner = owner.telegram_id if owner.telegram_id else ("player", owner.player_id)
+        key = (card_owner, chat_id)
         kept = _card_cache.get(key)
         if kept is not None:
             return web.json_response(kept)
         from db.database import AsyncSessionFactory
 
         async with AsyncSessionFactory() as session:
-            user = await gathered.chosen(session, owner.telegram_id, chat_id)
+            user = await gathered.chosen(session, owner.telegram_id, chat_id) if owner.telegram_id else None
+            if user is None and owner.player_id is not None:
+                user = await videos.player_of(session, owner)
             if user is None:
                 return web.json_response({"error": "not registered"}, status=404)
             handle = None
-            if _telegram.ready():
+            if owner.telegram_id and _telegram.ready():
                 try:
                     chat = await _telegram.describe(owner.telegram_id)
                     handle = f"@{chat.username}" if chat.username else None
@@ -861,7 +871,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             try:
                 body = await _card_of(user, session, handle, owner.telegram_id)
             except Exception as exc:
-                logger.warning("the card of %s could not be gathered: %s", owner.telegram_id, exc)
+                logger.warning("the card of %s could not be gathered: %s", card_owner, exc)
                 return web.json_response({"error": "no card"}, status=502)
         _card_cache[key] = body
         return web.json_response(body)
@@ -877,9 +887,14 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         from tasks import live_tracker
 
         async with AsyncSessionFactory() as session:
-            user = await gathered.chosen(session, owner.telegram_id)
+            user = await gathered.chosen(session, owner.telegram_id) if owner.telegram_id else None
             if user is None and owner.player_id is not None:
                 user = await videos.player_of(session, owner)
+            if user is not None:
+                from utils.timeutils import utcnow
+
+                user.last_seen_at = utcnow()
+                await session.commit()
         if user is None or not user.osu_user_id:
             return web.json_response({"error": "not registered"}, status=404)
         heard = live_tracker.nudge(int(user.osu_user_id))
@@ -901,6 +916,9 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             player = await videos.player_of(session, owner)
             if player is None:
                 return web.json_response({"error": "not registered"}, status=404)
+            from utils.timeutils import utcnow
+
+            player.last_seen_at = utcnow()
             verdict, row = await witnessed.keep(session, player.id, told)
             osu_user_id = player.osu_user_id
         if verdict == witnessed.BAD:
@@ -909,6 +927,8 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.json_response({"error": verdict}, status=429)
         if verdict == witnessed.KEPT:
             await witnessed.learn_soon(AsyncSessionFactory, _osu, row.id)
+            gathered.forget_gathered()
+            await events.hub.tell(None, "live")
             if osu_user_id and row.passed:
                 live_tracker.nudge(int(osu_user_id))
         return web.json_response({"kept": verdict == witnessed.KEPT, "play": row.id if row is not None else None}, status=201 if verdict == witnessed.KEPT else 200)
@@ -1043,7 +1063,8 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.json_response({"error": "not registered"}, status=404)
         if verdict == gathered.NOT_UNLOCKED:
             return web.json_response({"error": "not unlocked"}, status=403)
-        for key in ((owner.telegram_id, chat_id), (owner.telegram_id, None)):
+        card_owner = owner.telegram_id if owner.telegram_id else ("player", owner.player_id)
+        for key in ((card_owner, chat_id), (card_owner, None)):
             _card_cache.pop(key)
         return web.json_response({"title": code})
 

@@ -178,6 +178,7 @@ async def signed_in(session, osu_user: dict[str, Any]) -> Optional[Player]:
         "total_score": _number(stats.get("total_score")),
         "avatar_url": osu_user.get("avatar_url"),
         "cover_url": (osu_user.get("cover") or {}).get("url") or osu_user.get("cover_url"),
+        "last_seen_at": utcnow(),
     }
     if player is None:
         player = Player(osu_user_id=osu_id, telegram_id=None, **seen)
@@ -187,6 +188,9 @@ async def signed_in(session, osu_user: dict[str, Any]) -> Optional[Player]:
             if value is not None:
                 setattr(player, name, value)
     await session.flush()
+    from services.leaderboard.snapshots import capture_player_snapshot
+
+    await capture_player_snapshot(session, player)
     return player
 
 async def link_telegram(session, player_id: int, telegram_id: int) -> str:

@@ -14,7 +14,7 @@ router = Router(name="settings_account")
 
 async def _account_view(tg_id: int, lang: str = "en"):
     from services.oauth.token_manager import has_oauth
-    from services.render_farm.billing import held_for
+    from services.render_farm.billing import held_for, tier_name
     async with get_db_session() as session:
         user = await get_registered_identity_user(session, tg_id)
         linked = bool(user and user.osu_user_id)
@@ -40,7 +40,7 @@ async def _account_view(tg_id: int, lang: str = "en"):
     if held is None:
         text += t("sts.acc.sub_none", lang)
     else:
-        tier = escape_html(held["name"] or t("sts.acc.sub_creator", lang))
+        tier = escape_html(tier_name(held["name"], lang) or t("sts.acc.sub_creator", lang))
         text += t("sts.acc.sub" if held["active"] else "sts.acc.sub_ended", lang, name=tier, stage=held["stage"])
     rows = [[InlineKeyboardButton(text=t("sts.kb.ruleset", lang, mode=rulesets.TITLES[await rulesets.preferred(tg_id) or 0]), callback_data="st:acc:mode")]]
     if held is not None and held["active"]:

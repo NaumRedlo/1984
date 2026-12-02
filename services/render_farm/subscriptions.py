@@ -179,6 +179,7 @@ def badge_of(rows, choice, prices, at: datetime) -> dict | None:
         "show_badge": True if choice is None else bool(choice.show_badge),
         "show_title": True if choice is None else bool(choice.show_title),
         "tint_cards": tints(choice),
+        "tint_titles": tints(choice, "tint_titles"),
         "active": any(has_access(row, at) for row in rows),
     }
 
