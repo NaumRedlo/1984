@@ -62,6 +62,7 @@ TIER_NAMES_EN = {
     "комиссар": "Commissar",
     "советник": "Counselor",
     "член президиума": "Presidium Member",
+    "создатель": "Creator",
 }
 TIER_NAMES_RU = {en.lower(): ru for ru, en in (
     ("Сторонник", "Supporter"),
@@ -69,6 +70,7 @@ TIER_NAMES_RU = {en.lower(): ru for ru, en in (
     ("Комиссар", "Commissar"),
     ("Советник", "Counselor"),
     ("Член Президиума", "Presidium Member"),
+    ("Создатель", "Creator"),
 )}
 
 
@@ -250,15 +252,15 @@ def routes(guard, who, catalogue=None, provider=None):
     async def account(request):
         denied = await guard(request)
         if denied is not None:
-            return None, denied
+            return None, None, denied
         owner = await who(request)
         if owner is None:
-            return None, web.json_response({"error": "sign in required"}, status=401)
+            return None, None, web.json_response({"error": "sign in required"}, status=401)
         async with AsyncSessionFactory() as session:
             player = await player_of(session, owner)
         if player is None:
-            return None, web.json_response({"error": "link your osu! account first"}, status=403)
-        return player.id, None
+            return None, None, web.json_response({"error": "link your osu! account first"}, status=403)
+        return player.id, getattr(player, "osu_user_id", None), None
 
     async def plans(request):
         denied = await guard(request)
@@ -273,11 +275,17 @@ def routes(guard, who, catalogue=None, provider=None):
         return web.json_response({"plans": [{"id": price.key, **asdict(price)} for price in prices]}, headers=NO_STORE)
 
     async def current(request):
-        player_id, denied = await account(request)
+        player_id, osu_id, denied = await account(request)
         if denied is not None:
             return denied
+        prices = await listed()
         shown = await subscriptions.status(player_id, provider)
-        return web.json_response({"subscription": shown, "badge": await subscriptions.badge(player_id, await listed())}, headers=NO_STORE)
+        badge = await subscriptions.badge(player_id, prices)
+        if osu_id in CREATORS:
+            if shown is None or not shown.get("access"):
+                shown = subscriptions.creator_subscription()
+            badge = await subscriptions.creator_badge(player_id, prices, CREATOR_MARK)
+        return web.json_response({"subscription": shown, "badge": badge}, headers=NO_STORE)
 
     async def listed():
         try:
@@ -286,7 +294,7 @@ def routes(guard, who, catalogue=None, provider=None):
             return ()
 
     async def worn(request):
-        player_id, denied = await account(request)
+        player_id, osu_id, denied = await account(request)
         if denied is not None:
             return denied
         try:
@@ -296,11 +304,17 @@ def routes(guard, who, catalogue=None, provider=None):
             if any(flag is not None and not isinstance(flag, bool) for flag in (show_badge, show_title)):
                 raise ValueError("invalid switch")
             if title is not None:
-                title = identifier(title)
+                if isinstance(title, str) and (title == "creator" or (title.startswith("grant-tier") and title[10:].isdigit())):
+                    title = title
+                else:
+                    title = identifier(title)
         except (ValueError, TypeError, AttributeError):
             return web.json_response({"error": "invalid badge settings"}, status=400)
         try:
-            shown = await subscriptions.wear(player_id, show_badge, show_title, title, await listed())
+            shown = await subscriptions.wear(
+                player_id, show_badge, show_title, title, await listed(),
+                creator=(osu_id in CREATORS), creator_mark=CREATOR_MARK,
+            )
         except subscriptions.Refused as refused:
             return web.json_response({"error": refused.reason}, status=409, headers=NO_STORE)
         return web.json_response({"badge": shown}, headers=NO_STORE)
@@ -315,7 +329,8 @@ def routes(guard, who, catalogue=None, provider=None):
             wanted = [int(value) for value in request.query.get("players", "").split(",") if value.strip()][:200]
         except ValueError:
             return web.json_response({"error": "invalid players"}, status=400)
-        shown = await subscriptions.badges(wanted, await listed())
+        prices = await listed()
+        shown = await subscriptions.badges(wanted, prices)
         osu_by_player: dict[int, int | None] = {}
         if wanted:
             from sqlalchemy import select
@@ -324,6 +339,15 @@ def routes(guard, who, catalogue=None, provider=None):
             async with AsyncSessionFactory() as session:
                 rows = (await session.execute(select(Player.id, Player.osu_user_id).where(Player.id.in_(wanted)))).all()
             osu_by_player = {int(pid): int(osu_id) if osu_id else None for pid, osu_id in rows}
+        for pid, osu_id in osu_by_player.items():
+            if osu_id in CREATORS:
+                made = await subscriptions.creator_badge(pid, prices, CREATOR_MARK)
+                if made["show_badge"] or made["show_title"]:
+                    shown[pid] = {
+                        "rank": made["tier"]["rank"] if made["show_badge"] else None,
+                        "stage": made["stage"],
+                        "title": made["title"] if made["show_title"] else None,
+                    }
         tints = await title_palettes_of(osu_by_player) if osu_by_player else {}
         return web.json_response(
             {
@@ -334,7 +358,7 @@ def routes(guard, who, catalogue=None, provider=None):
         )
 
     async def checkout(request):
-        player_id, denied = await account(request)
+        player_id, _, denied = await account(request)
         if denied is not None:
             return denied
         try:
@@ -366,7 +390,7 @@ def routes(guard, who, catalogue=None, provider=None):
         return web.json_response({"subscription": shown}, status=201, headers=NO_STORE)
 
     async def cancelled(request):
-        player_id, denied = await account(request)
+        player_id, _, denied = await account(request)
         if denied is not None:
             return denied
         try:

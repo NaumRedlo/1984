@@ -27,6 +27,21 @@ DAYS = {"MONTHLY": 30, "PERIOD_90_DAYS": 90, "PERIOD_180_DAYS": 180, "PERIOD_YEA
 MOST_CARRIED = timedelta(days=1095)
 MOST_RATE = 50.0
 STAGES = (timedelta(days=90), timedelta(days=365), timedelta(days=730))
+CANONICAL_TIERS = (
+    ("supporter", "Сторонник", 0),
+    ("delegate", "Делегат", 1),
+    ("commissar", "Комиссар", 2),
+    ("counselor", "Советник", 3),
+    ("presidium", "Член Президиума", 4),
+)
+TIER_RANK_BY_NAME = {
+    "сторонник": 0, "supporter": 0,
+    "делегат": 1, "delegate": 1,
+    "комиссар": 2, "commissar": 2,
+    "советник": 3, "counselor": 3, "councilor": 3, "advisor": 3,
+    "член президиума": 4, "presidium member": 4, "presidium": 4, "президиум": 4,
+    "создатель": 2, "creator": 2,
+}
 
 
 class Refused(Exception):
@@ -121,15 +136,34 @@ def counted(row, at: datetime) -> bool:
     return row.paid_until is not None or has_access(row, at)
 
 
-def lived(row, at: datetime) -> timedelta:
+def span_of(row, at: datetime) -> tuple[datetime, datetime] | None:
     if not counted(row, at):
-        return timedelta()
+        return None
     end = row.cancelled_at if row.state == "replaced" and row.cancelled_at is not None else (until(row) or at)
-    return max(min(end, at) - row.created_at, timedelta())
+    start = naive(row.created_at)
+    stop = min(naive(end), at)
+    return (start, stop) if stop > start else None
+
+
+def lived(row, at: datetime) -> timedelta:
+    span = span_of(row, at)
+    return (span[1] - span[0]) if span is not None else timedelta()
 
 
 def tenure(rows, at: datetime) -> timedelta:
-    return sum((lived(row, at) for row in rows), timedelta())
+    spans = sorted((span for row in rows if (span := span_of(row, at)) is not None), key=lambda pair: pair[0])
+    if not spans:
+        return timedelta()
+    total = timedelta()
+    cur_start, cur_end = spans[0]
+    for start, end in spans[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return total + (cur_end - cur_start)
 
 
 def stage_of(served: timedelta, paid: bool) -> int:
@@ -138,8 +172,29 @@ def stage_of(served: timedelta, paid: bool) -> int:
     return 1 + sum(1 for edge in STAGES if served >= edge)
 
 
+def next_stage_days(served: timedelta) -> int | None:
+    for edge in STAGES:
+        if served < edge:
+            return max(1, (edge - served).days + (1 if (edge - served).seconds else 0))
+    return None
+
+
 def offer_of(row) -> str:
     return row.plan_key.split(":")[0]
+
+
+def rank_for_tier(offer: str, name: str, order: list[str]) -> int | None:
+    if offer in order:
+        return order.index(offer)
+    if offer.startswith("grant-tier"):
+        try:
+            idx = int(offer[len("grant-tier"):])
+            if 0 <= idx < len(CANONICAL_TIERS):
+                return idx
+        except ValueError:
+            pass
+    clean = (name or "").strip().lower()
+    return TIER_RANK_BY_NAME.get(clean)
 
 
 def tier_order(prices) -> list[str]:
@@ -168,12 +223,17 @@ def badge_of(rows, choice, prices, at: datetime) -> dict | None:
     served = tenure(rows, at)
 
     def tier(offer: str) -> dict:
-        return {"offer": offer, "name": owned.get(offer, ""), "rank": order.index(offer) if offer in order else None}
+        name = owned.get(offer, "")
+        return {"offer": offer, "name": name, "rank": rank_for_tier(offer, name, order)}
+
+    def sort_key(offer: str):
+        r = rank_for_tier(offer, owned.get(offer, ""), order)
+        return (len(order) + 10 if r is None else r, offer)
 
     return {
         "tier": tier(offer_of(current)),
         "title": tier(worn),
-        "owned": [tier(offer) for offer in sorted(owned, key=lambda offer: (order.index(offer) if offer in order else len(order), offer))],
+        "owned": [tier(offer) for offer in sorted(owned, key=sort_key)],
         "stage": stage_of(served, True),
         "served_days": served.days,
         "show_badge": True if choice is None else bool(choice.show_badge),
@@ -181,6 +241,66 @@ def badge_of(rows, choice, prices, at: datetime) -> dict | None:
         "tint_cards": tints(choice),
         "tint_titles": tints(choice, "tint_titles"),
         "active": any(has_access(row, at) for row in rows),
+    }
+
+
+def _all_tier_entries(prices) -> list[dict]:
+    order = tier_order(prices)
+    names_by_offer: dict[str, str] = {}
+    for price in prices:
+        if price.offer_id not in names_by_offer:
+            names_by_offer[price.offer_id] = price.name or price.title
+    entries = [{"offer": "creator", "name": "Создатель", "rank": 2}]
+    if order:
+        for idx, offer in enumerate(order):
+            entries.append({"offer": offer, "name": names_by_offer.get(offer, ""), "rank": idx})
+    else:
+        for slug, ru_name, idx in CANONICAL_TIERS:
+            entries.append({"offer": f"grant-tier{idx}", "name": ru_name, "rank": idx})
+    return entries
+
+
+def creator_subscription() -> dict:
+    return {
+        "state": "active",
+        "access": True,
+        "plan": {
+            "id": "creator",
+            "title": "Создатель",
+            "name": "Создатель",
+            "amount": "0",
+            "currency": "RUB",
+            "periodicity": "LIFETIME",
+        },
+        "paid_until": None,
+        "carried_seconds": 0,
+        "cancelled_at": None,
+        "created_at": None,
+        "payment_url": None,
+        "change": None,
+    }
+
+
+async def creator_badge(player_id: int | None, prices, mark: dict) -> dict:
+    choice = None
+    if player_id:
+        async with AsyncSessionFactory() as session:
+            choice = await session.get(BillingBadge, int(player_id))
+    entries = _all_tier_entries(prices)
+    by_offer = {entry["offer"]: entry for entry in entries}
+    base = {"offer": "creator", "name": "Создатель", "rank": int(mark["rank"])}
+    worn_offer = choice.title_offer if choice is not None and choice.title_offer in by_offer else "creator"
+    return {
+        "tier": base,
+        "title": by_offer.get(worn_offer, base),
+        "owned": entries,
+        "stage": int(mark["stage"]),
+        "served_days": STAGES[-1].days,
+        "show_badge": True if choice is None else bool(choice.show_badge),
+        "show_title": True if choice is None else bool(choice.show_title),
+        "tint_cards": tints(choice),
+        "tint_titles": tints(choice, "tint_titles"),
+        "active": True,
     }
 
 
@@ -227,10 +347,12 @@ async def tint(player_id: int, what: str, on: bool) -> None:
         await session.commit()
 
 
-async def wear(player_id: int, show_badge, show_title, title_offer, prices) -> dict:
+async def wear(player_id: int, show_badge, show_title, title_offer, prices, creator: bool = False, creator_mark: dict | None = None) -> dict:
     async with AsyncSessionFactory() as session:
         rows = await rows_of(session, player_id)
         owned = {offer_of(row) for row in rows if counted(row, now())}
+        if creator:
+            owned |= {entry["offer"] for entry in _all_tier_entries(prices)}
         if not owned:
             raise Refused("none")
         if title_offer is not None and title_offer not in owned:
@@ -246,7 +368,134 @@ async def wear(player_id: int, show_badge, show_title, title_offer, prices) -> d
         if title_offer is not None:
             choice.title_offer = title_offer
         await session.commit()
+        if creator:
+            return await creator_badge(player_id, prices, creator_mark or {"rank": 2, "stage": 4})
         return badge_of(rows, choice, prices, now())
+
+
+def _offer_for_rank(rank: int, prices) -> tuple[str, str]:
+    rank = max(0, min(len(CANONICAL_TIERS) - 1, int(rank)))
+    _, canonical_name, _ = CANONICAL_TIERS[rank]
+    order = tier_order(prices)
+    if rank < len(order):
+        offer = order[rank]
+        found = next((p for p in prices if p.offer_id == offer), None)
+        name = (found.name or found.title) if found is not None else canonical_name
+        return offer, name or canonical_name
+    return f"grant-tier{rank}", canonical_name
+
+
+def _periodicity_for_days(days: int | None) -> str:
+    if days is None:
+        return "LIFETIME"
+    if days == 30:
+        return "MONTHLY"
+    if days == 90:
+        return "PERIOD_90_DAYS"
+    if days == 180:
+        return "PERIOD_180_DAYS"
+    if days == 365:
+        return "PERIOD_YEAR"
+    return f"DAYS_{days}"
+
+
+async def grant(player_id: int, rank: int, days: int | None = 30, prices=(), at: datetime | None = None) -> dict:
+    """Grant or extend a manual subscription for a player."""
+    if days is not None and days <= 0:
+        days = None
+    offer, tier_title = _offer_for_rank(rank, prices)
+    periodicity = _periodicity_for_days(days)
+    plan_key = f"{offer}:RUB:{periodicity}"
+    async with lock_of(player_id):
+        async with AsyncSessionFactory() as session:
+            moment_now = naive(at) if at is not None else now()
+            rows = await rows_of(session, player_id)
+            active_grants = [r for r in rows if r.invoice_id is None and has_access(r, moment_now)]
+            same_tier = next(
+                (r for r in active_grants if rank_for_tier(offer_of(r), r.name or r.title, tier_order(prices)) == rank),
+                None,
+            )
+            if same_tier is not None:
+                if days is None:
+                    same_tier.paid_until = None
+                    same_tier.periodicity = "LIFETIME"
+                elif same_tier.paid_until is not None:
+                    same_tier.paid_until = max(same_tier.paid_until, moment_now) + timedelta(days=days)
+                same_tier.state = "active"
+                same_tier.cancelled_at = None
+                same_tier.updated_at = moment_now
+                row = same_tier
+            else:
+                for old in active_grants:
+                    old.state = "replaced"
+                    old.cancelled_at = old.cancelled_at or moment_now
+                    old.updated_at = moment_now
+                row = BillingSubscription(
+                    id=uuid.uuid4().hex,
+                    player_id=player_id,
+                    invoice_id=None,
+                    plan_key=plan_key,
+                    title=tier_title,
+                    name=tier_title,
+                    amount="0",
+                    currency="RUB",
+                    periodicity=periodicity,
+                    email="grant@local",
+                    payment_url=None,
+                    state="active",
+                    paid_until=None if days is None else moment_now + timedelta(days=days),
+                    cancelled_at=None,
+                    checked_at=moment_now,
+                    replaces_id=active_grants[0].id if active_grants else None,
+                    credit_rate=None,
+                    bonus_seconds=0,
+                    settled_at=moment_now,
+                    created_at=moment_now,
+                    updated_at=moment_now,
+                )
+                session.add(row)
+            await session.commit()
+            rows = await rows_of(session, player_id)
+            choice = await session.get(BillingBadge, player_id)
+            return {"subscription": view(row, moment_now), "badge": badge_of(rows, choice, prices, moment_now)}
+
+
+async def revoke(player_id: int, at: datetime | None = None) -> int:
+    """Revoke active manually granted subscriptions for a player. Returns count revoked."""
+    async with lock_of(player_id):
+        async with AsyncSessionFactory() as session:
+            moment_now = naive(at) if at is not None else now()
+            rows = await rows_of(session, player_id)
+            revoked = 0
+            for row in rows:
+                if row.invoice_id is None and has_access(row, moment_now):
+                    row.state = "cancelled"
+                    row.paid_until = moment_now
+                    row.cancelled_at = moment_now
+                    row.bonus_seconds = 0
+                    row.updated_at = moment_now
+                    revoked += 1
+            if revoked:
+                await session.commit()
+            return revoked
+
+
+async def summary(player_id: int, prices=(), at: datetime | None = None) -> dict:
+    moment_now = naive(at) if at is not None else now()
+    async with AsyncSessionFactory() as session:
+        rows = await rows_of(session, player_id)
+        choice = await session.get(BillingBadge, player_id)
+    served = tenure(rows, moment_now)
+    made = badge_of(rows, choice, prices, moment_now)
+    active = next((row for row in rows if has_access(row, moment_now)), None)
+    return {
+        "active": view(active, moment_now) if active is not None else None,
+        "badge": made,
+        "served_days": served.days,
+        "stage": made["stage"] if made is not None else 0,
+        "next_stage_days": next_stage_days(served) if made is not None else STAGES[0].days,
+        "manual": bool(active is not None and active.invoice_id is None),
+    }
 
 
 def per_day(amount, periodicity) -> Decimal | None:

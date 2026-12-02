@@ -46,6 +46,17 @@ CATEGORIES: tuple[Category, ...] = (
         CommandSpec("incident", "Сбой по коду",
                     "Причина, данные и трассировка сбоя.", args="<код>"),
     )),
+    Category("billing", "💎", "Подписки", (
+        CommandSpec("givesub", "Выдать подписку",
+                    "Выдать или продлить подписку игроку (уровень 1–5 или название, срок в днях/3m/1y/навсегда).",
+                    args="<игрок> <уровень> [срок]"),
+        CommandSpec("revokesub", "Снять подписку",
+                    "Отменить выданную вручную подписку игрока.",
+                    args="<игрок>", destructive=True),
+        CommandSpec("subinfo", "Статус подписки",
+                    "Показать тариф, срок, стаж и ступень значка игрока.",
+                    args="<игрок>"),
+    )),
 )
 
 def find_category(key: str) -> Optional[Category]:
