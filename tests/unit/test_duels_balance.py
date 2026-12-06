@@ -241,3 +241,32 @@ async def _labelled_more(factory):
             session.add(DuelMapAnalysis(revision_hash=digest, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="m",
                                         stars=5.0, features=_features(kind, number)))
         await session.commit()
+
+
+async def test_add_map_accepts_hd_and_legacy_feature_version_maps_within_star_range(factory):
+    from services.duels import balance, importer
+
+    digest_old = "a" * 32
+    digest_hd = "b" * 32
+    async with factory() as session:
+        session.add(DuelRole(player_id=1, role=balance.BALANCE_REVIEWER, granted_by=1))
+        session.add(DuelMapRevision(beatmap_id=7001, beatmapset_id=70010, hash=digest_old, status="ok", ranked_status="ranked"))
+        session.add(DuelMapAssignment(beatmap_id=7001, slot=None, state="UNASSIGNED", revision_hash=digest_old, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=digest_old, mods="NF", engine_version="t", feature_version="features-v3", model_version="m", stars=6.2, features={}))
+        session.add(DuelMapRevision(beatmap_id=7002, beatmapset_id=70020, hash=digest_hd, status="ok", ranked_status="ranked"))
+        session.add(DuelMapAssignment(beatmap_id=7002, slot=None, state="UNASSIGNED", revision_hash=digest_hd, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=digest_hd, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="m", stars=6.0, features={}))
+        session.add(DuelMapAnalysis(revision_hash=digest_hd, mods="NFHD", engine_version="t", feature_version=FEATURE_VERSION, model_version="m", stars=None, features={}))
+        await session.commit()
+
+    assert await importer._stars(None, 7002, "NFHD", 6.0) == pytest.approx(6.0)
+    assert await importer._stars(None, 7002, "NFDT", 4.5) == pytest.approx(6.3)
+    assert await importer._stars(None, 7002, "NFHR", 5.0) == pytest.approx(5.4)
+
+    async def bring(bid: int):
+        return "known", {"beatmap_id": bid, "status": "ranked", "stars": 6.1}
+
+    added_old = await balance.add_map(factory, 1, 7001, "NM1", "", (1,), bring)
+    assert added_old["outcome"] == "known"
+    added_hd = await balance.add_map(factory, 1, 7002, "HD2", "", (1,), bring)
+    assert added_hd["outcome"] == "known"

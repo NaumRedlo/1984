@@ -40,10 +40,14 @@ async def seen_of(session, digest: Optional[str]) -> tuple[Optional[dict[str, An
 GROUP_MODS = {"NM": "NF", "FM": "NF", "TB": "NF", "HD": "NFHD", "HR": "NFHR", "DT": "NFDT"}
 
 async def known(factory, entry: dict[str, Any]) -> bool:
+    digest = entry.get("checksum") or ""
     async with factory() as session:
         found = await session.scalar(select(DuelMapAssignment.beatmap_id).where(
-            DuelMapAssignment.beatmap_id == entry["beatmap_id"], DuelMapAssignment.revision_hash == (entry.get("checksum") or "")))
-    return found is not None
+            DuelMapAssignment.beatmap_id == entry["beatmap_id"], DuelMapAssignment.revision_hash == digest))
+        if found is None:
+            return False
+        analysed = await _analysed(session, digest)
+        return set(ANALYSED).issubset(analysed)
 
 async def _analysed(session, digest: str) -> set[str]:
     return set((await session.scalars(select(DuelMapAnalysis.mods).where(DuelMapAnalysis.revision_hash == digest,
@@ -53,14 +57,21 @@ async def _stars(osu, beatmap_id: int, mods: str, nominal: float) -> Optional[fl
     wanted = bits(mods) & ~MOD_BITS["NF"]
     if not wanted:
         return nominal
-    if osu is None:
-        return None
-    try:
-        found = await osu.get_beatmap_attributes(beatmap_id, wanted)
-    except Exception:
-        return None
-    value = (found or {}).get("star_rating")
-    return float(value) if value is not None else None
+    if osu is not None:
+        try:
+            found = await osu.get_beatmap_attributes(beatmap_id, wanted)
+            value = (found or {}).get("star_rating")
+            if value is not None:
+                return float(value)
+        except Exception:
+            pass
+    if nominal and nominal > 0:
+        if wanted & MOD_BITS["DT"]:
+            return round(float(nominal) * DT_STARS, 3)
+        if wanted & MOD_BITS["HR"]:
+            return round(float(nominal) * 1.08, 3)
+        return float(nominal)
+    return None
 
 async def ingest(factory, fetch, osu, entry: dict[str, Any], folder: str, model=None,
                  now: Optional[datetime] = None) -> str:
