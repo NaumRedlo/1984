@@ -3,7 +3,10 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Any, Optional, Union
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from services.duels.features import FEATURE_VERSION
 from services.duels.rules import SLOTS, reserved
@@ -170,18 +173,31 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
                           weights: Optional[list[float]] = None) -> float:
     if len(logits_list) < 6:
         return 1.0
-    logits = np.asarray(logits_list, dtype=np.float64)
-    target = np.asarray(targets, dtype=np.float64)
-    sw = np.asarray(weights if weights is not None else [1.0] * len(logits_list), dtype=np.float64)
-    total_w = float(np.sum(sw)) or 1.0
     reg = 0.05 if len(logits_list) < 24 else 0.01
+    if np is not None:
+        logits = np.asarray(logits_list, dtype=np.float64)
+        target = np.asarray(targets, dtype=np.float64)
+        sw = np.asarray(weights if weights is not None else [1.0] * len(logits_list), dtype=np.float64)
+        total_w = float(np.sum(sw)) or 1.0
 
-    def loss(temp: float) -> float:
-        scaled = logits / temp
-        scaled = scaled - np.max(scaled, axis=1, keepdims=True)
-        log_probs = scaled - np.log(np.sum(np.exp(scaled), axis=1, keepdims=True))
-        nll = -float(np.sum(sw[:, None] * target * log_probs)) / total_w
-        return nll + reg * (math.log(temp) ** 2)
+        def loss(temp: float) -> float:
+            scaled = logits / temp
+            scaled = scaled - np.max(scaled, axis=1, keepdims=True)
+            log_probs = scaled - np.log(np.sum(np.exp(scaled), axis=1, keepdims=True))
+            nll = -float(np.sum(sw[:, None] * target * log_probs)) / total_w
+            return nll + reg * (math.log(temp) ** 2)
+    else:
+        sw_list = weights if weights is not None else [1.0] * len(logits_list)
+        total_w = sum(sw_list) or 1.0
+
+        def loss(temp: float) -> float:
+            nll = 0.0
+            for row, tgt, w in zip(logits_list, targets, sw_list):
+                scaled = [v / temp for v in row]
+                top = max(scaled)
+                lse = top + math.log(sum(math.exp(v - top) for v in scaled))
+                nll -= w * sum(t * (v - lse) for t, v in zip(tgt, scaled) if t)
+            return nll / total_w + reg * (math.log(temp) ** 2)
 
     grid = [0.35 + 0.05 * i for i in range(44)]
     best_t = min(grid, key=loss)
@@ -230,24 +246,46 @@ class SlotModel:
         num_classes = len(classes)
         if not data:
             return cls(normaliser, [[0.0] * width for _ in classes], [0.0] * num_classes, MODEL_VERSION, classes, paths, temperature)
-        X = np.asarray(data, dtype=np.float64)
-        Y = np.asarray(targets, dtype=np.float64)
-        sw = np.asarray(eff_weights, dtype=np.float64)[:, None]
-        total_w = float(np.sum(sw)) or 1.0
-        W = np.zeros((num_classes, width), dtype=np.float64)
-        b = np.zeros(num_classes, dtype=np.float64)
         tick = max(1, steps // 100)
+        if np is not None:
+            X = np.asarray(data, dtype=np.float64)
+            Y = np.asarray(targets, dtype=np.float64)
+            sw = np.asarray(eff_weights, dtype=np.float64)[:, None]
+            total_w = float(np.sum(sw)) or 1.0
+            W = np.zeros((num_classes, width), dtype=np.float64)
+            b = np.zeros(num_classes, dtype=np.float64)
+            for step in range(steps):
+                logits = X @ W.T + b
+                logits -= np.max(logits, axis=1, keepdims=True)
+                exp = np.exp(logits)
+                probs = exp / np.sum(exp, axis=1, keepdims=True)
+                err = (probs - Y) * sw
+                b -= rate * (np.sum(err, axis=0) / total_w)
+                W -= rate * ((err.T @ X) / total_w + strength * W)
+                if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
+                    progress(step + 1)
+            return cls(normaliser, W.tolist(), b.tolist(), MODEL_VERSION, classes, paths, temperature)
+        weights = [[0.0] * width for _ in classes]
+        bias = [0.0] * num_classes
+        total_w = sum(eff_weights) or 1.0
         for step in range(steps):
-            logits = X @ W.T + b
-            logits -= np.max(logits, axis=1, keepdims=True)
-            exp = np.exp(logits)
-            probs = exp / np.sum(exp, axis=1, keepdims=True)
-            err = (probs - Y) * sw
-            b -= rate * (np.sum(err, axis=0) / total_w)
-            W -= rate * ((err.T @ X) / total_w + strength * W)
+            grad_w = [[0.0] * width for _ in classes]
+            grad_b = [0.0] * num_classes
+            for row, target, sw_i in zip(data, targets, eff_weights):
+                probabilities = _softmax([b_k + sum(w * x for w, x in zip(ws, row)) for ws, b_k in zip(weights, bias)])
+                for k, probability in enumerate(probabilities):
+                    error = (probability - target[k]) * sw_i
+                    grad_b[k] += error
+                    line = grad_w[k]
+                    for j, x in enumerate(row):
+                        line[j] += error * x
+            for k in range(num_classes):
+                bias[k] -= rate * grad_b[k] / total_w
+                for j in range(width):
+                    weights[k][j] -= rate * (grad_w[k][j] / total_w + strength * weights[k][j])
             if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
                 progress(step + 1)
-        return cls(normaliser, W.tolist(), b.tolist(), MODEL_VERSION, classes, paths, temperature)
+        return cls(normaliser, weights, bias, MODEL_VERSION, classes, paths, temperature)
 
     def raw_scores(self, raw: list[float]) -> tuple[list[float], list[float]]:
         row = self.normaliser.apply(raw)

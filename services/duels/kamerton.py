@@ -3,7 +3,10 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 from services.duels import catalog
 from services.duels.features import FEATURE_VERSION
@@ -82,41 +85,78 @@ def fit_softmax(rows: list[list[float]], targets: list[list[float]], strength: f
     if not rows:
         return [], []
     width, classes = len(rows[0]), len(targets[0])
-    X = np.asarray(rows, dtype=np.float64)
-    Y = np.asarray(targets, dtype=np.float64)
-    sw = np.asarray(sample_weights if sample_weights is not None else [1.0] * len(rows), dtype=np.float64)[:, None]
-    total_w = float(np.sum(sw)) or 1.0
-    W = np.zeros((classes, width), dtype=np.float64)
-    b = np.zeros(classes, dtype=np.float64)
     tick = max(1, steps // 100)
+    if np is not None:
+        X = np.asarray(rows, dtype=np.float64)
+        Y = np.asarray(targets, dtype=np.float64)
+        sw = np.asarray(sample_weights if sample_weights is not None else [1.0] * len(rows), dtype=np.float64)[:, None]
+        total_w = float(np.sum(sw)) or 1.0
+        W = np.zeros((classes, width), dtype=np.float64)
+        b = np.zeros(classes, dtype=np.float64)
+        for step in range(steps):
+            logits = X @ W.T + b
+            logits -= np.max(logits, axis=1, keepdims=True)
+            exp = np.exp(logits)
+            probs = exp / np.sum(exp, axis=1, keepdims=True)
+            err = (probs - Y) * sw
+            b -= rate * (np.sum(err, axis=0) / total_w)
+            W -= rate * ((err.T @ X) / total_w + strength * W)
+            if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
+                progress(step + 1)
+        return W.tolist(), b.tolist()
+    sw_list = sample_weights if sample_weights is not None else [1.0] * len(rows)
+    total_w = sum(sw_list) or 1.0
+    weights = [[0.0] * width for _ in range(classes)]
+    bias = [0.0] * classes
     for step in range(steps):
-        logits = X @ W.T + b
-        logits -= np.max(logits, axis=1, keepdims=True)
-        exp = np.exp(logits)
-        probs = exp / np.sum(exp, axis=1, keepdims=True)
-        err = (probs - Y) * sw
-        b -= rate * (np.sum(err, axis=0) / total_w)
-        W -= rate * ((err.T @ X) / total_w + strength * W)
+        grad_w = [[0.0] * width for _ in range(classes)]
+        grad_b = [0.0] * classes
+        for row, target, sw_i in zip(rows, targets, sw_list):
+            probabilities = _softmax([b_k + sum(w * x for w, x in zip(ws, row)) for ws, b_k in zip(weights, bias)])
+            for k in range(classes):
+                error = (probabilities[k] - target[k]) * sw_i
+                grad_b[k] += error
+                line = grad_w[k]
+                for j, x in enumerate(row):
+                    line[j] += error * x
+        for k in range(classes):
+            bias[k] -= rate * grad_b[k] / total_w
+            for j in range(width):
+                weights[k][j] -= rate * (grad_w[k][j] / total_w + strength * weights[k][j])
         if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
             progress(step + 1)
-    return W.tolist(), b.tolist()
+    return weights, bias
 
 def fit_binary(rows: list[list[float]], labels: list[float], weights_of: list[float], strength: float, steps: int, rate: float) -> tuple[list[float], float]:
     if not rows:
         return [], 0.0
-    X = np.asarray(rows, dtype=np.float64)
-    y = np.asarray(labels, dtype=np.float64)
-    sw = np.asarray(weights_of, dtype=np.float64)
-    total = max(1e-9, float(np.sum(sw)))
-    W = np.zeros(X.shape[1], dtype=np.float64)
-    b = 0.0
+    if np is not None:
+        X = np.asarray(rows, dtype=np.float64)
+        y = np.asarray(labels, dtype=np.float64)
+        sw = np.asarray(weights_of, dtype=np.float64)
+        total = max(1e-9, float(np.sum(sw)))
+        W = np.zeros(X.shape[1], dtype=np.float64)
+        b = 0.0
+        for _ in range(steps):
+            z = np.clip(X @ W + b, -30.0, 30.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            err = sw * (p - y)
+            b -= rate * float(np.sum(err)) / total
+            W -= rate * ((err @ X) / total + strength * W)
+        return W.tolist(), float(b)
+    width, total = len(rows[0]), max(1e-9, sum(weights_of))
+    weights, bias = [0.0] * width, 0.0
     for _ in range(steps):
-        z = np.clip(X @ W + b, -30.0, 30.0)
-        p = 1.0 / (1.0 + np.exp(-z))
-        err = sw * (p - y)
-        b -= rate * float(np.sum(err)) / total
-        W -= rate * ((err @ X) / total + strength * W)
-    return W.tolist(), float(b)
+        grad_w, grad_b = [0.0] * width, 0.0
+        for row, label, weight in zip(rows, labels, weights_of):
+            error = weight * (_sigmoid(bias + sum(w * x for w, x in zip(weights, row))) - label)
+            grad_b += error
+            for j, x in enumerate(row):
+                grad_w[j] += error * x
+        bias -= rate * grad_b / total
+        for j in range(width):
+            weights[j] -= rate * (grad_w[j] / total + strength * weights[j])
+    return weights, bias
 
 @dataclass
 class Example:
