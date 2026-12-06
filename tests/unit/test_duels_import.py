@@ -315,7 +315,9 @@ def test_wiki_pools_become_slots_and_foreign_slots_become_negatives():
         ("grand finals", "NM1", 1, 10), ("grand finals", "NM2", 2, 20), ("grand finals", "NM5", 3, 30),
         ("grand finals", "HD2", 4, 40), ("grand finals", "FL1", 5, 50), ("grand finals", "TB", 6, 60)]
     assert [corpus.label(e.original_slot) for e in found] == ["NM1", "NM2", "NM5", "HD2", None, "TB"], "Flashlight is no catalogue slot"
-    assert (corpus.label("FM4"), corpus.label("FM3"), corpus.label("NM7")) == (None, "FM3", "NM7"), "the fourth free mod pick is no slot at all"
+    assert (corpus.label("FM4"), corpus.label("HD4"), corpus.label("HR4"), corpus.label("DT4"), corpus.label("FM3"), corpus.label("NM7")) == (
+        None, None, None, None, "FM3", "NM7"
+    ), "retired 4th mod slots are no slots at all"
 
 async def test_the_corpus_is_filed_apart_from_the_catalogue_and_trains_a_shadow_model(factory, tmp_path):
     from db.models.duel import DuelModelVersion

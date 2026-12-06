@@ -9,7 +9,7 @@ except ImportError:
     np = None
 
 from services.duels.features import FEATURE_VERSION
-from services.duels.rules import SLOTS, reserved
+from services.duels.rules import RETIRED_SLOTS, SLOTS, reserved
 
 MODEL_VERSION = "slots-logreg-v1"
 OTHER = "OTHER"
@@ -155,12 +155,15 @@ def _effective_weights(labels: list[str], sample_weights: Optional[list[float]],
         counts: dict[str, int] = {}
         for label in labels:
             counts[label] = counts.get(label, 0) + 1
-        mean_count = len(labels) / max(1, len(counts))
+        working_counts = [counts[slot] for slot in SLOTS if counts.get(slot, 0) > 0]
+        mean_count = (sum(working_counts) / len(working_counts)) if working_counts else (len(labels) / max(1, len(counts)))
         balanced = []
         for weight, label in zip(base, labels):
-            factor = (mean_count / max(1, counts[label])) ** class_balance
-            ceiling = 1.2 if label == OTHER else 2.2
-            balanced.append(weight * max(0.6, min(ceiling, factor)))
+            if label in SLOTS:
+                factor = (mean_count / max(1, counts[label])) ** class_balance
+                balanced.append(weight * max(0.85, min(1.45, factor)))
+            else:
+                balanced.append(weight)
         base = balanced
     total = sum(base)
     if total > 0:
@@ -242,7 +245,7 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
                         right += 1
             return count, right
 
-    grid = [round(0.75 + 0.02 * i, 2) for i in range(23)] + [1.20]  # 0.75 .. 1.20
+    grid = [round(0.70 + 0.02 * i, 2) for i in range(19)]  # 0.70 .. 1.06
     nll_by_t = {temp: nll_loss(temp) for temp in grid}
     best_t = min(grid, key=lambda temp: nll_by_t[temp])
     best_nll = nll_by_t[best_t]
@@ -251,7 +254,7 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
         min_count = max(10, int(0.05 * len(logits_list)))
         passing = []
         for temp in grid:
-            if nll_by_t[temp] > best_nll + 0.06:
+            if nll_by_t[temp] > best_nll + 0.12:
                 continue
             count, right = confident_stats(temp)
             if count >= min_count and right / count >= target_precision:
@@ -371,7 +374,7 @@ class SlotModel:
         if paths not in allowed or body.get("features", FEATURE_VERSION) != FEATURE_VERSION:
             raise ValueError("model was built for other features")
         extra = classes[len(SLOTS):-1] if classes[-1:] == (OTHER,) else classes[len(SLOTS):]
-        if classes[:len(SLOTS)] != SLOTS or not all(reserved(name) for name in extra) \
+        if classes[:len(SLOTS)] != SLOTS or not all(reserved(name) or name in RETIRED_SLOTS for name in extra) \
                 or len(body.get("weights") or ()) != len(classes) or len(body.get("bias") or ()) != len(classes):
             raise ValueError("model was built for other classes")
         raw_temp = body.get("temperature", 1.0)

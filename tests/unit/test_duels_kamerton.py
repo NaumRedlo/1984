@@ -220,9 +220,10 @@ def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature
     model = kamerton.StackedModel.fit(base + rejected, steps=60)
     # REJECTED maps train the separate QualityGate instead of stealing probability mass inside slot softmax.
     assert OTHER not in model.slots.classes
+    assert not {"FM4", "HD4", "HR4", "DT4"} & set(model.slots.classes)
     assert model.quality is not None
     assert model.layer.hidden_weights is not None
-    assert 0.75 <= model.slots.temperature <= 1.20
+    assert 0.70 <= model.slots.temperature <= 1.06
     assert model.quality.accepts(base[0].plain, base[0].views)
     assert not model.quality.accepts(rejected[0].plain, rejected[0].views)
     assert kamerton.decide(model, rejected[0]).slot is None
@@ -246,3 +247,14 @@ def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature
     legacy_loaded = kamerton.load_model(legacy)
     assert legacy_loaded.slots.temperature == pytest.approx(1.0)
     assert legacy_loaded.quality is None and legacy_loaded.layer.hidden_weights is None
+    # Saved models published before retiring DT4/HD4/HR4/FM4 must still load cleanly.
+    with_retired = {
+        **body,
+        "slots": {
+            **body["slots"],
+            "classes": list(body["slots"]["classes"]) + ["DT4"],
+            "weights": list(body["slots"]["weights"]) + [[0.0] * len(body["slots"]["paths"])],
+            "bias": list(body["slots"]["bias"]) + [0.0],
+        },
+    }
+    assert "DT4" in kamerton.load_model(with_retired).slots.classes

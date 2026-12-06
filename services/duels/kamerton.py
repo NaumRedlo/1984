@@ -22,7 +22,7 @@ PARTS: dict[str, tuple[str, dict[str, float]]] = {
     "NM5": ("NM", {"speed": 1.0}), "NM6": ("NM", {"gimmick": 0.5, "reading": 0.5}),
     "HD1": ("HD", {"aim": 1.0}), "HD2": ("HD", {"reading": 1.0}), "HD3": ("HD", {"tech": 0.5, "alt": 0.5}),
     "HR1": ("HR", {"aim": 1.0}), "HR2": ("HR", {"precision": 1.0}), "HR3": ("HR", {"tech": 1.0}),
-    "DT1": ("DT", {"aim": 1.0}), "DT2": ("DT", {"speed": 1.0}), "DT3": ("DT", {"burst": 1.0}), "DT4": ("DT", {"tech": 0.5, "gimmick": 0.5}),
+    "DT1": ("DT", {"aim": 1.0}), "DT2": ("DT", {"speed": 1.0}), "DT3": ("DT", {"burst": 1.0}),
     "FM1": ("FM", {"aim": 1.0}), "FM2": ("FM", {"precision": 0.5, "reading": 0.5}), "FM3": ("FM", {"tech": 1.0}),
     "TB": ("NM", {"mix": 1.0}),
 }
@@ -271,7 +271,7 @@ class SkillModModel:
         return Prediction(slot, probability, margin, probabilities, outside)
 
 SKILL_HIDDEN = 24
-QUALITY_THRESHOLD = 0.22
+QUALITY_THRESHOLD = 0.15
 QUALITY_MIN_EACH = 5
 
 
@@ -380,9 +380,7 @@ class QualityGate:
         rows = [norm.apply(row) for row in raw]
         labels = [1.0] * len(approved) + [0.0] * len(rejected)
         pos_weights = [1.5 if ex.decided else 0.5 for ex in approved]
-        pos_total = sum(pos_weights) or 1.0
-        rej_w = max(0.5, min(1.5, (pos_total / max(1, len(rejected))) ** 0.4))
-        sample_weights = pos_weights + [rej_w] * len(rejected)
+        sample_weights = pos_weights + [1.0] * len(rejected)
         weights, bias = fit_binary(rows, labels, sample_weights, strength, steps, rate)
         return cls(norm, weights, bias, QUALITY_THRESHOLD)
 
@@ -448,7 +446,7 @@ class StackedModel:
         oof_logits, oof_targets, oof_weights, oof_truths = [], [], [], []
         if len(sets) >= STACK_FOLDS and len(known) >= 12:
             full_targets = targets_of(labels, slots.classes, also, shares)
-            cal_steps = max(40, steps // 2)
+            cal_steps = steps if np is not None else max(40, steps // 2)
             for fold in range(STACK_FOLDS):
                 held = {set_id for at, set_id in enumerate(sets) if at % STACK_FOLDS == fold}
                 tr_idx = [at for at, ex in enumerate(known) if ex.set_id not in held]
@@ -728,8 +726,9 @@ async def decision_examples(factory) -> list[Example]:
                 continue
             plain, views = await importer.seen_of(session, revision.hash)
             if plain:
+                sec = catalog.secondary_of(assignment)
                 found.append(Example(plain, views, assignment.slot, int(revision.beatmapset_id or assignment.beatmap_id), 0, False,
-                                     catalog.secondary_of(assignment), True, True, assignment.tier,
+                                     sec if sec in PARTS else None, True, True, assignment.tier,
                                      tuple(reason for reason in assignment.reasons or () if reason in REASON_SKILLS)))
     return found
 
@@ -786,8 +785,9 @@ async def feedback_examples(factory) -> list[Example]:
                 continue
             plain, views = await importer.seen_of(session, revision.hash)
             if plain:
+                sec = catalog.secondary_of(assignment)
                 found.append(Example(plain, views, assignment.slot, int(revision.beatmapset_id or bid), 0, False,
-                                     catalog.secondary_of(assignment), False, False, None, (), feedback_verified=True))
+                                     sec if sec in PARTS else None, False, False, None, (), feedback_verified=True))
     return found
 
 async def examples(factory) -> list[Example]:
