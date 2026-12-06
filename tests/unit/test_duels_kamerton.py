@@ -200,13 +200,12 @@ def test_kamerton_is_trusted_only_in_slots_with_enough_right_confident_answers()
     assert kamerton.trusted(None) == frozenset() and kamerton.trusted({"test": {}}) == frozenset()
 
 
-def test_stacked_model_learns_other_class_respects_weights_and_calibrates_temperature():
+def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature():
     import json
     from dataclasses import replace
 
     from services.duels.slot_model import OTHER
 
-    noise = _Noise(42)
     base = _examples(30)
     rejected = [
         kamerton.Example(_features(**{"effective.ar": 6.0, "effective.cs": 2.0, "length_seconds": 30.0}),
@@ -219,12 +218,31 @@ def test_stacked_model_learns_other_class_respects_weights_and_calibrates_temper
     assert exemplary.weight() > borderline.weight() > fb_ok.weight()
 
     model = kamerton.StackedModel.fit(base + rejected, steps=60)
-    assert OTHER in model.slots.classes
-    assert 0.35 <= model.slots.temperature <= 2.5
+    # REJECTED maps train the separate QualityGate instead of stealing probability mass inside slot softmax.
+    assert OTHER not in model.slots.classes
+    assert model.quality is not None
+    assert model.layer.hidden_weights is not None
+    assert 0.75 <= model.slots.temperature <= 1.20
+    assert model.quality.accepts(base[0].plain, base[0].views)
+    assert not model.quality.accepts(rejected[0].plain, rejected[0].views)
+    assert kamerton.decide(model, rejected[0]).slot is None
+
     body = json.loads(json.dumps(model.dump()))
     assert body["slots"]["temperature"] == pytest.approx(model.slots.temperature)
+    assert "quality" in body and "hidden_weights" in body["skills"]
     loaded = kamerton.load_model(body)
     assert loaded.slots.temperature == pytest.approx(model.slots.temperature)
-    # Legacy models without temperature field still load cleanly with default 1.0
-    legacy = {**body, "slots": {k: v for k, v in body["slots"].items() if k != "temperature"}}
-    assert kamerton.load_model(legacy).slots.temperature == pytest.approx(1.0)
+    assert loaded.quality is not None and loaded.layer.hidden_weights is not None
+    assert loaded.quality.probability(base[0].plain, base[0].views) == pytest.approx(
+        model.quality.probability(base[0].plain, base[0].views)
+    )
+
+    # Legacy models without temperature, hidden MLP, or quality gate still load cleanly.
+    legacy = {
+        **{k: v for k, v in body.items() if k != "quality"},
+        "slots": {k: v for k, v in body["slots"].items() if k != "temperature"},
+        "skills": {k: v for k, v in body["skills"].items() if not k.startswith("hidden_")},
+    }
+    legacy_loaded = kamerton.load_model(legacy)
+    assert legacy_loaded.slots.temperature == pytest.approx(1.0)
+    assert legacy_loaded.quality is None and legacy_loaded.layer.hidden_weights is None

@@ -270,11 +270,68 @@ class SkillModModel:
         slot = best if best in SLOTS and not outside else None
         return Prediction(slot, probability, margin, probabilities, outside)
 
+SKILL_HIDDEN = 24
+QUALITY_THRESHOLD = 0.22
+QUALITY_MIN_EACH = 5
+
+
+def _fit_skill_mlp(rows: list[list[float]], targets: list[list[float]], sample_weights: list[float],
+                   strength: float, steps: int, progress=None) -> tuple[list[list[float]], list[float], list[list[float]], list[float], list[list[float]]]:
+    X = np.asarray(rows, dtype=np.float64)
+    Y = np.asarray(targets, dtype=np.float64)
+    sw = np.asarray(sample_weights, dtype=np.float64)[:, None]
+    total_w = float(np.sum(sw)) or 1.0
+    width, classes = X.shape[1], Y.shape[1]
+    hidden = SKILL_HIDDEN
+    rng = np.random.default_rng(1984 + width * 31 + classes)
+    W = np.zeros((classes, width), dtype=np.float64)
+    b = np.zeros(classes, dtype=np.float64)
+    W_h = rng.normal(0.0, 1.0 / math.sqrt(max(1, width)), size=(hidden, width))
+    b_h = np.zeros(hidden, dtype=np.float64)
+    W_o = np.zeros((classes, hidden), dtype=np.float64)
+    params = [W, b, W_h, b_h, W_o]
+    m_buf = [np.zeros_like(p) for p in params]
+    v_buf = [np.zeros_like(p) for p in params]
+    beta1, beta2, eps = 0.9, 0.999, 1e-8
+    lr = 0.025
+    nl_strength = strength * 2.5
+    tick = max(1, steps // 100)
+    for step in range(1, steps + 1):
+        z_h = X @ W_h.T + b_h
+        a_h = np.tanh(z_h)
+        logits = X @ W.T + b + a_h @ W_o.T
+        logits -= np.max(logits, axis=1, keepdims=True)
+        exp = np.exp(logits)
+        probs = exp / np.sum(exp, axis=1, keepdims=True)
+        err = (probs - Y) * sw
+        g_b = np.sum(err, axis=0) / total_w
+        g_W = (err.T @ X) / total_w + strength * W
+        g_Wo = (err.T @ a_h) / total_w + nl_strength * W_o
+        dh = (err @ W_o) * (1.0 - a_h * a_h)
+        g_bh = np.sum(dh, axis=0) / total_w
+        g_Wh = (dh.T @ X) / total_w + nl_strength * W_h
+        grads = [g_W, g_b, g_Wh, g_bh, g_Wo]
+        b1_corr = 1.0 - beta1 ** step
+        b2_corr = 1.0 - beta2 ** step
+        for idx, (param, grad) in enumerate(zip(params, grads)):
+            m_buf[idx] = beta1 * m_buf[idx] + (1.0 - beta1) * grad
+            v_buf[idx] = beta2 * v_buf[idx] + (1.0 - beta2) * (grad * grad)
+            m_hat = m_buf[idx] / b1_corr
+            v_hat = v_buf[idx] / b2_corr
+            param -= lr * m_hat / (np.sqrt(v_hat) + eps)
+        if progress is not None and (step % tick == 0 or step == steps):
+            progress(step)
+    return W.tolist(), b.tolist(), W_h.tolist(), b_h.tolist(), W_o.tolist()
+
+
 @dataclass
 class SkillLayer:
     norm: Normaliser
     weights: list[list[float]]
     bias: list[float]
+    hidden_weights: Optional[list[list[float]]] = None
+    hidden_bias: Optional[list[float]] = None
+    hidden_out: Optional[list[list[float]]] = None
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float, steps: int, rate: float, progress=None) -> "SkillLayer":
@@ -283,7 +340,11 @@ class SkillLayer:
         rows = [cls.row_of(norm, example.plain) for example in skill_examples]
         targets = [[example.skills().get(skill, 0.0) for skill in SKILLS] for example in skill_examples]
         weights = [example.weight() for example in skill_examples]
-        return cls(norm, *fit_softmax(rows, targets, strength, steps, rate, progress, sample_weights=weights))
+        if np is not None and len(skill_examples) >= 24:
+            W, b, W_h, b_h, W_o = _fit_skill_mlp(rows, targets, weights, strength, steps, progress)
+            return cls(norm, W, b, W_h, b_h, W_o)
+        W, b = fit_softmax(rows, targets, strength, steps, rate, progress, sample_weights=weights)
+        return cls(norm, W, b)
 
     @staticmethod
     def row_of(norm: Normaliser, plain: dict[str, Any]) -> list[float]:
@@ -292,10 +353,63 @@ class SkillLayer:
 
     def skills(self, plain: dict[str, Any]) -> list[float]:
         row = self.row_of(self.norm, plain)
-        return _softmax([b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)])
+        logits = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)]
+        if self.hidden_weights is not None and self.hidden_bias is not None and self.hidden_out is not None:
+            act = [math.tanh(hb + sum(w * x for w, x in zip(hw, row))) for hw, hb in zip(self.hidden_weights, self.hidden_bias)]
+            logits = [logit + sum(w * a for w, a in zip(wo, act)) for logit, wo in zip(logits, self.hidden_out)]
+        return _softmax(logits)
 
     def both(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> list[float]:
         return self.skills(plain) + self.skills(views.get("NFDT") or plain)
+
+
+@dataclass
+class QualityGate:
+    norm: Normaliser
+    weights: list[float]
+    bias: float
+    threshold: float = QUALITY_THRESHOLD
+
+    @classmethod
+    def fit(cls, approved: list[Example], rejected: list[Example], strength: float = 0.02, steps: int = 250, rate: float = 0.4) -> Optional["QualityGate"]:
+        if len(approved) < QUALITY_MIN_EACH or len(rejected) < QUALITY_MIN_EACH:
+            return None
+        pool = approved + rejected
+        raw = [seen_vector(ex.plain, ex.views) for ex in pool]
+        norm = Normaliser.fit(raw)
+        rows = [norm.apply(row) for row in raw]
+        labels = [1.0] * len(approved) + [0.0] * len(rejected)
+        pos_weights = [1.5 if ex.decided else 0.5 for ex in approved]
+        pos_total = sum(pos_weights) or 1.0
+        rej_w = max(0.5, min(1.5, (pos_total / max(1, len(rejected))) ** 0.4))
+        sample_weights = pos_weights + [rej_w] * len(rejected)
+        weights, bias = fit_binary(rows, labels, sample_weights, strength, steps, rate)
+        return cls(norm, weights, bias, QUALITY_THRESHOLD)
+
+    def probability(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> float:
+        row = self.norm.apply(seen_vector(plain, views))
+        return _sigmoid(self.bias + sum(w * x for w, x in zip(self.weights, row)))
+
+    def accepts(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> bool:
+        return self.probability(plain, views) >= self.threshold
+
+    def dump(self) -> dict[str, Any]:
+        return {"weights": self.weights, "bias": self.bias, "threshold": self.threshold,
+                "centre": self.norm.centre, "spread": self.norm.spread, "low": self.norm.low, "high": self.norm.high}
+
+    @classmethod
+    def load(cls, body: dict[str, Any]) -> "QualityGate":
+        width = len(SEEN)
+        norm = checked_normaliser(body, width)
+        weights = _numbers(body.get("weights"), width, "quality weights")
+        bias = body.get("bias")
+        threshold = body.get("threshold", QUALITY_THRESHOLD)
+        if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not math.isfinite(bias):
+            raise ValueError("quality bias does not fit the model")
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0.0 <= float(threshold) <= 1.0:
+            raise ValueError("quality threshold does not fit the model")
+        return cls(norm, weights, float(bias), float(threshold))
+
 
 STACK_FOLDS = 3
 SKILL_PATHS = tuple(f"skill.{skill}" for skill in SKILLS) + tuple(f"NFDT:skill.{skill}" for skill in SKILLS)
@@ -305,10 +419,12 @@ class StackedModel:
     layer: SkillLayer
     slots: SlotModel
     version: str = VERSION + "-stacked"
+    quality: Optional[QualityGate] = None
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float = 0.01, steps: int = 300, rate: float = 0.5, progress=None) -> "StackedModel":
-        known = [example for example in examples if example.slot in PARTS or example.slot == OTHER]
+        known = [example for example in examples if example.slot in PARTS]
+        rejected = [example for example in examples if example.slot == OTHER]
         outside: dict[int, list[float]] = {}
         sets = sorted({example.set_id for example in known})
         def reporter(part):
@@ -329,7 +445,7 @@ class StackedModel:
         slots = SlotModel.fit(rows, labels, strength, steps, rate, paths=SEEN + SKILL_PATHS,
                               also=also, share=shares, progress=reporter(STACK_FOLDS),
                               sample_weights=sample_weights, class_balance=CLASS_BALANCE)
-        oof_logits, oof_targets, oof_weights = [], [], []
+        oof_logits, oof_targets, oof_weights, oof_truths = [], [], [], []
         if len(sets) >= STACK_FOLDS and len(known) >= 12:
             full_targets = targets_of(labels, slots.classes, also, shares)
             cal_steps = max(40, steps // 2)
@@ -349,13 +465,26 @@ class StackedModel:
                     if labels[i] not in class_index:
                         continue
                     _, scores = fold_model.raw_scores(rows[i])
-                    aligned = [scores[class_index[c]] if c in class_index else -10.0 for c in slots.classes]
+                    base_ar, hr_cs = known[i].gates()
+                    aligned = []
+                    for c in slots.classes:
+                        if (c == "HD2" and base_ar > HD2_MOST_AR) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
+                            aligned.append(-100.0)
+                        elif c in class_index:
+                            aligned.append(scores[class_index[c]])
+                        else:
+                            aligned.append(-10.0)
                     oof_logits.append(aligned)
                     oof_targets.append(full_targets[i])
                     oof_weights.append(sample_weights[i])
+                    oof_truths.append(labels[i])
             if oof_logits:
-                slots.temperature = calibrate_temperature(oof_logits, oof_targets, oof_weights)
-        return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots)
+                slots.temperature = calibrate_temperature(
+                    oof_logits, oof_targets, oof_weights,
+                    truths=oof_truths, classes=slots.classes, target_precision=TRUSTED_PRECISION,
+                )
+        quality = QualityGate.fit(known, rejected)
+        return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots, quality=quality)
 
     def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
         raw = seen_vector(features, views) + self.layer.both(features, views or {})
@@ -369,15 +498,26 @@ class StackedModel:
         second = next((k for k in ranked[1:] if model.classes[k] != OTHER), None)
         margin = probabilities[best] - (probabilities[second] if second is not None else 0.0)
         outside = model.normaliser.outside(raw)
-        slot = model.classes[best] if model.classes[best] in SLOTS and not outside else None
+        quality_ok = self.quality is None or self.quality.accepts(features, views or {})
+        slot = model.classes[best] if model.classes[best] in SLOTS and not outside and quality_ok else None
         reasons = sorted(((model.paths[j], model.weights[best][j] * row[j]) for j in range(len(model.paths))), key=lambda pair: -abs(pair[1]))[:5]
         return Prediction(slot, probabilities[best], margin, dict(zip(model.classes, probabilities)), outside, reasons, levels_of(model.paths, row, reasons))
 
     def dump(self) -> dict[str, Any]:
         layer = self.layer
-        return {"kind": "stacked", "version": self.version, "features": FEATURE_VERSION, "slots": self.slots.dump(),
-                "skills": {"names": list(SKILLS), "weights": layer.weights, "bias": layer.bias, "centre": layer.norm.centre,
-                           "spread": layer.norm.spread, "low": layer.norm.low, "high": layer.norm.high}}
+        skills_body: dict[str, Any] = {
+            "names": list(SKILLS), "weights": layer.weights, "bias": layer.bias,
+            "centre": layer.norm.centre, "spread": layer.norm.spread, "low": layer.norm.low, "high": layer.norm.high,
+        }
+        if layer.hidden_weights is not None and layer.hidden_bias is not None and layer.hidden_out is not None:
+            skills_body["hidden_weights"] = layer.hidden_weights
+            skills_body["hidden_bias"] = layer.hidden_bias
+            skills_body["hidden_out"] = layer.hidden_out
+        out: dict[str, Any] = {"kind": "stacked", "version": self.version, "features": FEATURE_VERSION,
+                               "slots": self.slots.dump(), "skills": skills_body}
+        if self.quality is not None:
+            out["quality"] = self.quality.dump()
+        return out
 
     @classmethod
     def load(cls, body: dict[str, Any]) -> "StackedModel":
@@ -385,10 +525,21 @@ class StackedModel:
         if body.get("features") != FEATURE_VERSION or tuple(skills.get("names") or ()) != SKILLS or tuple(slots.get("paths") or ()) != SEEN + SKILL_PATHS:
             raise ValueError("model was built for other features")
         width = len(PATHS) + len(SKILLS)
+        hw = skills.get("hidden_weights")
+        hb = skills.get("hidden_bias")
+        ho = skills.get("hidden_out")
+        if hw is not None or hb is not None or ho is not None:
+            if not isinstance(hb, list) or not hb:
+                raise ValueError("skill hidden bias does not fit the model")
+            hidden_size = len(hb)
+            hw = _matrix(hw, hidden_size, width, "skill hidden weights")
+            hb = _numbers(hb, hidden_size, "skill hidden bias")
+            ho = _matrix(ho, len(SKILLS), hidden_size, "skill hidden out")
         layer = SkillLayer(checked_normaliser(skills, len(PATHS)), _matrix(skills["weights"], len(SKILLS), width, "skill weights"),
-                           _numbers(skills["bias"], len(SKILLS), "skill bias"))
+                           _numbers(skills["bias"], len(SKILLS), "skill bias"), hw, hb, ho)
         model = SlotModel.load({"version": body.get("version", VERSION), **slots, "features": FEATURE_VERSION}, allowed=(SEEN + SKILL_PATHS,))
-        return cls(layer, model, body.get("version", VERSION + "-stacked"))
+        quality = QualityGate.load(body["quality"]) if body.get("quality") is not None else None
+        return cls(layer, model, body.get("version", VERSION + "-stacked"), quality)
 
 def load_model(body: dict[str, Any]):
     return StackedModel.load(body) if body.get("kind") == "stacked" else SlotModel.load(body)

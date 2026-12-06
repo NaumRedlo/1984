@@ -170,7 +170,10 @@ def _effective_weights(labels: list[str], sample_weights: Optional[list[float]],
 
 
 def calibrate_temperature(logits_list: list[list[float]], targets: list[list[float]],
-                          weights: Optional[list[float]] = None) -> float:
+                          weights: Optional[list[float]] = None,
+                          truths: Optional[list[str]] = None,
+                          classes: Optional[tuple[str, ...]] = None,
+                          target_precision: float = 0.90) -> float:
     if len(logits_list) < 6:
         return 1.0
     reg = 0.05 if len(logits_list) < 24 else 0.01
@@ -180,17 +183,39 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
         sw = np.asarray(weights if weights is not None else [1.0] * len(logits_list), dtype=np.float64)
         total_w = float(np.sum(sw)) or 1.0
 
-        def loss(temp: float) -> float:
+        def nll_loss(temp: float) -> float:
             scaled = logits / temp
             scaled = scaled - np.max(scaled, axis=1, keepdims=True)
             log_probs = scaled - np.log(np.sum(np.exp(scaled), axis=1, keepdims=True))
             nll = -float(np.sum(sw[:, None] * target * log_probs)) / total_w
             return nll + reg * (math.log(temp) ** 2)
+
+        def confident_stats(temp: float) -> tuple[int, int]:
+            if truths is None or classes is None:
+                return 0, 0
+            scaled = logits / temp
+            scaled = scaled - np.max(scaled, axis=1, keepdims=True)
+            exp = np.exp(scaled)
+            probs = exp / np.sum(exp, axis=1, keepdims=True)
+            order = np.argsort(-probs, axis=1)
+            best = order[:, 0]
+            second = order[:, 1] if probs.shape[1] > 1 else best
+            best_p = probs[np.arange(len(probs)), best]
+            second_p = probs[np.arange(len(probs)), second] if probs.shape[1] > 1 else np.zeros_like(best_p)
+            margin = best_p - second_p
+            count = right = 0
+            for idx, (b_idx, p_val, m_val) in enumerate(zip(best, best_p, margin)):
+                slot = classes[int(b_idx)]
+                if slot in SLOTS and p_val >= 0.80 and m_val >= 0.20:
+                    count += 1
+                    if truths[idx] == slot:
+                        right += 1
+            return count, right
     else:
         sw_list = weights if weights is not None else [1.0] * len(logits_list)
         total_w = sum(sw_list) or 1.0
 
-        def loss(temp: float) -> float:
+        def nll_loss(temp: float) -> float:
             nll = 0.0
             for row, tgt, w in zip(logits_list, targets, sw_list):
                 scaled = [v / temp for v in row]
@@ -199,18 +224,42 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
                 nll -= w * sum(t * (v - lse) for t, v in zip(tgt, scaled) if t)
             return nll / total_w + reg * (math.log(temp) ** 2)
 
-    grid = [0.35 + 0.05 * i for i in range(44)]
-    best_t = min(grid, key=loss)
-    lo, hi = max(0.35, best_t - 0.08), min(2.5, best_t + 0.08)
-    phi = (math.sqrt(5.0) - 1.0) / 2.0
-    for _ in range(18):
-        c = hi - phi * (hi - lo)
-        d = lo + phi * (hi - lo)
-        if loss(c) < loss(d):
-            hi = d
-        else:
-            lo = c
-    return round((lo + hi) / 2.0, 4)
+        def confident_stats(temp: float) -> tuple[int, int]:
+            if truths is None or classes is None:
+                return 0, 0
+            count = right = 0
+            for row, truth in zip(logits_list, truths):
+                probs = _softmax([v / temp for v in row])
+                ranked = sorted(range(len(classes)), key=lambda k: -probs[k])
+                b_idx = ranked[0]
+                s_idx = ranked[1] if len(ranked) > 1 else b_idx
+                p_val = probs[b_idx]
+                m_val = p_val - (probs[s_idx] if len(ranked) > 1 else 0.0)
+                slot = classes[b_idx]
+                if slot in SLOTS and p_val >= 0.80 and m_val >= 0.20:
+                    count += 1
+                    if truth == slot:
+                        right += 1
+            return count, right
+
+    grid = [round(0.75 + 0.02 * i, 2) for i in range(23)] + [1.20]  # 0.75 .. 1.20
+    nll_by_t = {temp: nll_loss(temp) for temp in grid}
+    best_t = min(grid, key=lambda temp: nll_by_t[temp])
+    best_nll = nll_by_t[best_t]
+
+    if truths is not None and classes is not None and len(logits_list) >= 30:
+        min_count = max(10, int(0.05 * len(logits_list)))
+        passing = []
+        for temp in grid:
+            if nll_by_t[temp] > best_nll + 0.06:
+                continue
+            count, right = confident_stats(temp)
+            if count >= min_count and right / count >= target_precision:
+                passing.append((count, right / count, -nll_by_t[temp], temp))
+        if passing:
+            return round(max(passing)[3], 4)
+
+    return round(best_t, 4)
 
 
 @dataclass

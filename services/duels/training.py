@@ -73,7 +73,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     emit = report or (lambda **_: None)
     emit(phase="gathering")
     examples = await kamerton.examples(factory)
-    if len({example.slot for example in examples}) < 2:
+    if len({example.slot for example in examples if example.slot in kamerton.PARTS}) < 2:
         return None
     printed = kamerton.fingerprint(examples)
     async with factory() as session:
@@ -89,7 +89,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     for name, held in folds:
         sets = {example.set_id for example in held}
         rest = [example for example in examples if example.set_id not in sets]
-        if held and len({example.slot for example in rest}) >= 2:
+        if held and len({example.slot for example in rest if example.slot in kamerton.PARTS}) >= 2:
             checks.append((name, held, rest))
     unit = (kamerton.STACK_FOLDS + 2) * steps
     total = (len(checks) + 1) * unit + len(checks) + 1
@@ -125,6 +125,8 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                     "secondary": sum(1 for example in examples if example.secondary),
                     "verified": sum(1 for example in corpus if example.verified),
                     "temperature": round(model.slots.temperature, 4),
+                    "quality_gate": model.quality is not None,
+                    "nonlinear_skills": model.layer.hidden_weights is not None,
                     "trusted": sorted(kamerton.trusted({"test": test_summary})),
                     "test": test_summary, "years": years, "fingerprint": printed}
     await balance.train(factory, version, model.dump(), found_report, _people(examples), now)
