@@ -50,6 +50,7 @@ UNKNOWN_MOD_WEIGHT = 0.3
 SECONDARY_SHARE = 0.25
 BORDERLINE_SHARE = 0.4
 TRUSTED_PRECISION = 0.90
+CALIBRATION_PRECISION = 0.92
 TRUSTED_LEAST = 10
 CLASS_BALANCE = 0.35
 FEEDBACK_MIN_PLAYED = 3
@@ -465,10 +466,10 @@ class StackedModel:
                 oof_logits = oof_lin
             slots.temperature = calibrate_temperature(
                 oof_logits, oof_targets, oof_weights,
-                truths=oof_truths, classes=slots.classes, target_precision=TRUSTED_PRECISION,
+                truths=oof_truths, classes=slots.classes, target_precision=CALIBRATION_PRECISION,
             )
             slot_temperatures = calibrate_slot_temperatures(
-                oof_logits, oof_truths, slots.classes, slots.temperature, target_precision=TRUSTED_PRECISION,
+                oof_logits, oof_truths, slots.classes, slots.temperature, target_precision=CALIBRATION_PRECISION,
             )
 
         gbdt: Optional[MulticlassGBDT] = None

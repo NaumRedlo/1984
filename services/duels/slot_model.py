@@ -170,7 +170,7 @@ def _effective_weights(labels: list[str], sample_weights: Optional[list[float]],
                 factor = (mean_count / max(1, counts[label])) ** class_balance
                 balanced.append(weight * max(0.85, min(1.45, factor)))
             else:
-                balanced.append(weight)
+                balanced.append(weight * 0.70)
         base = balanced
     total = sum(base)
     if total > 0:
@@ -274,7 +274,7 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
 
 def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str],
                                 classes: tuple[str, ...], base_temp: float,
-                                target_precision: float = 0.90) -> dict[str, float]:
+                                target_precision: float = 0.92) -> dict[str, float]:
     if len(logits_list) < 30 or not truths:
         return {}
     by_slot: dict[str, list[tuple[list[float], str]]] = {}
@@ -284,7 +284,7 @@ def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str
         if slot in SLOTS:
             by_slot.setdefault(slot, []).append((row, truth))
     found: dict[str, float] = {}
-    low_t = max(0.55, round(base_temp * 0.72, 2))
+    low_t = max(0.75, round(base_temp * 0.88, 2))
     high_t = min(1.30, round(base_temp * 1.35, 2))
     steps = max(1, int(round((high_t - low_t) / 0.02)))
     grid = [round(low_t + 0.02 * i, 2) for i in range(steps + 1)]
@@ -320,8 +320,8 @@ def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str
                 found[slot] = chosen
         else:
             base_count, base_right = eval_t(base_temp)
-            if base_count >= 8 and base_right / base_count < target_precision - 0.05:
-                found[slot] = round(min(1.25, base_temp + 0.12), 4)
+            if base_count >= 5 and base_right / base_count < target_precision - 0.03:
+                found[slot] = round(min(1.30, base_temp + 0.14), 4)
     return found
 
 
