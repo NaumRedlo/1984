@@ -349,6 +349,7 @@ async def test_http_search_presence_matches_without_a_websocket(client, factory)
     assert not client.hub.owners
     waiting = await (await client.get("/render/duels", headers=_as(1))).json()
     assert waiting["queue"]["status"] == "waiting"
+    assert waiting["supported_clients"] == ["stable", "lazer"]
     duel_id = await matchmaker.offer(factory, client.hub.present)
     assert duel_id is not None
     for player in (1, 2):
@@ -544,3 +545,97 @@ async def test_new_duel_events_are_announced_to_the_participants_and_public_ones
     await client.hub.pump(factory)
     assert said[-1] == ({1, 2}, True), "a cancelled duel changes the list everyone sees"
     assert await client.hub.pump(factory) == 0 and len(said) == 2
+
+
+async def test_public_archive_paginates_tied_dates_and_exposes_only_finished_scores(client, factory, monkeypatch):
+    from datetime import datetime
+    from db.models.duel import Duel
+    from services.duels import archive
+
+    first = await (await client.post("/render/duels/invitations", json={"opponent_id": 2}, headers=_as(1, "archive-start"))).json()
+    assert (await client.get(f"/render/duels/archive/{first['id']}", headers=_as(3))).status == 404
+    async with factory() as session:
+        template = await session.get(Duel, first["id"])
+        template.state = states.COMPLETED
+        template.finalized_at = datetime(2026, 1, 1)
+        second = Duel(id="00000000-0000-0000-0000-000000000000", mode=template.mode, state=states.COMPLETED,
+                      finalized_at=template.finalized_at, rules_version=template.rules_version, seed=template.seed)
+        session.add(second)
+        await session.commit()
+    monkeypatch.setattr(archive, "PAGE_SIZE", 1)
+    page = await (await client.get("/render/duels/archive", headers=_as(3))).json()
+    assert [row["id"] for row in page["duels"]] == [first["id"]]
+    assert {seat["name"] for seat in page["duels"][0]["players"]} == {"one", "two"}
+    assert page["next"] == first["id"]
+    older = await (await client.get("/render/duels/archive", params={"before": page["next"]}, headers=_as(3))).json()
+    assert [row["id"] for row in older["duels"]] == ["00000000-0000-0000-0000-000000000000"]
+    assert older["next"] is None
+    assert await (await client.get(f"/render/duels/archive/{first['id']}", headers=_as(3))).json() == {"rounds": []}
+    assert (await client.get(f"/render/duels/{first['id']}", headers=_as(3))).status == 403
+
+async def test_archive_nonempty_round_result(client, factory):
+    from datetime import datetime
+    from db.models.duel import Duel, DuelRound, DuelAttempt, DuelRoundScore
+
+    duel = await (await client.post('/render/duels/invitations', json={'opponent_id': 2}, headers=_as(1, 'archive-round'))).json()
+    async with factory() as session:
+        match = await session.get(Duel, duel['id'])
+        match.state = states.COMPLETED
+        match.finalized_at = datetime(2026, 1, 1)
+        round_ = DuelRound(duel_id=duel['id'], ordinal=1, slot='NM1', state='done', winner_id=1)
+        session.add(round_)
+        await session.flush()
+        attempt = DuelAttempt(round_id=round_.id, attempt_no=1, expected_mods={})
+        session.add(attempt)
+        await session.flush()
+        session.add_all([DuelRoundScore(attempt_id=attempt.id, osu_user_id=101, score_v2=123456, mods=[], accuracy=0.98, max_combo=300),
+                         DuelRoundScore(attempt_id=attempt.id, osu_user_id=102, score_v2=100000, mods=[], accuracy=0.95, max_combo=200)])
+        await session.commit()
+    response = await client.get(f"/render/duels/archive/{duel['id']}", headers=_as(3))
+    assert response.status == 200
+    assert await response.json() == {'rounds': [{'ordinal': 1, 'slot': 'NM1', 'state': 'done', 'winner': 1, 'ties': 0, 'picked_by': None, 'scores': {'1': {'score': 123456, 'accuracy': 0.98, 'combo': 300}, '2': {'score': 100000, 'accuracy': 0.95, 'combo': 200}}, 'title': None}]}
+
+
+async def test_invitation_client_is_validated_and_persisted(client):
+    response = await client.post("/render/duels/invitations", json={"opponent_id": 2, "client": "lazer"}, headers=_as(1, "invite-lazer"))
+    assert response.status == 201
+    duel = await response.json()
+    assert duel["client"] == "lazer"
+    assert (await (await client.get(f"/render/duels/{duel['id']}", headers=_as(2))).json())["client"] == "lazer"
+    invalid = await client.post("/render/duels/invitations", json={"opponent_id": 3, "client": "other"}, headers=_as(1, "invite-invalid"))
+    assert invalid.status == 409 or invalid.status == 422
+
+async def test_search_heartbeat_is_shared_between_processes(client, factory):
+    from services.duels import matchmaker
+
+    for player in (1, 2):
+        response = await client.post("/render/duels/queue", headers=_as(player, f"shared-search-{player}"))
+        assert response.status == 200
+        await client.get("/render/duels", headers=_as(player))
+    other_process = live.Hub()
+    assert await matchmaker.offer(factory, other_process.present) is not None
+
+
+async def test_simultaneous_searches_are_matched_without_bancho(client, factory, monkeypatch):
+    from services.duels import matchmaker
+    from tasks import duels
+
+    responses = await asyncio.gather(*(client.post("/render/duels/queue", headers=_as(player, f"simultaneous-{player}")) for player in (1, 2)))
+    assert [response.status for response in responses] == [200, 200]
+    assert duels._bancho(factory, None, client.hub) is None
+    stop = asyncio.Event()
+    monkeypatch.setattr(duels, "MATCH_EVERY", 0.01)
+    worker = asyncio.create_task(duels._matching(factory, stop, client.hub.present))
+    try:
+        for _ in range(100):
+            async with factory() as session:
+                from sqlalchemy import select
+                from db.models.duel import Duel
+                if await session.scalar(select(Duel.id)) is not None:
+                    break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("matching worker did not offer a duel")
+    finally:
+        stop.set()
+        await worker

@@ -39,7 +39,7 @@ async def factory(tmp_path):
                                             model_version="none", stars=stars, features=features))
         session.add(DuelBalanceReview(beatmap_id=3, revision_hash=f"{3:032x}", reason="uncertain_revealed", requested_at=utcnow()))
         old = utcnow() - timedelta(minutes=9)
-        session.add(Duel(id="stuck-1", mode="rated", state=states.PAUSED, rules_version="v1", seed="s", pause_reason="absence", updated_at=old,
+        session.add(Duel(id="stuck-1", mode="rated", state=states.PAUSED, rules_version="v1", seed="s", phase=3, pause_reason="absence", updated_at=old,
                          created_at=old, wins_a=1, wins_b=0))
         session.add(Duel(id="done-1", mode="rated", state=states.COMPLETED, rules_version="v1", seed="s", finalized_at=utcnow(), winner_id=2,
                          wins_a=1, wins_b=3))
@@ -176,6 +176,7 @@ async def test_stuck_duels_the_journal_the_people_and_the_live_list(factory):
                          DuelRound(duel_id="stuck-1", ordinal=2, slot="HR2", state="PLAYING"),
                          DuelEvent(duel_id="stuck-1", sequence=7, type="state", payload={"from": "PLAYING", "to": "PAUSED", "reason": "absence"},
                                    state_version=9),
+                         DuelDeadline(duel_id="stuck-1", state_version=2, phase=1, kind="room_join", expires_at=utcnow() - timedelta(minutes=3)),
                          DuelDeadline(duel_id="stuck-1", state_version=9, phase=3, kind="reconnect", expires_at=utcnow())])
         await session.commit()
     detail = (await desk.stuck(factory, 1, present=lambda player: player == 1))[0]

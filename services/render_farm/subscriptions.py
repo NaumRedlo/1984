@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from db.database import AsyncSessionFactory
 from db.models.billing import BillingBadge, BillingEvent, BillingSubscription
+from db.models.player import Player
 from services.lava_top import ADJUSTMENTS, LavaClient, LavaConfig, LavaError, identifier
 
 from utils.logger import get_logger
@@ -282,10 +283,15 @@ def creator_subscription() -> dict:
 
 
 async def creator_badge(player_id: int | None, prices, mark: dict) -> dict:
+    from sqlalchemy.exc import OperationalError
+
     choice = None
     if player_id:
-        async with AsyncSessionFactory() as session:
-            choice = await session.get(BillingBadge, int(player_id))
+        try:
+            async with AsyncSessionFactory() as session:
+                choice = await session.get(BillingBadge, int(player_id))
+        except OperationalError:
+            choice = None
     entries = _all_tier_entries(prices)
     by_offer = {entry["offer"]: entry for entry in entries}
     base = {"offer": "creator", "name": "Создатель", "rank": int(mark["rank"])}
@@ -325,8 +331,14 @@ async def badges(player_ids, prices) -> dict[int, dict]:
         shown = {}
         for player_id, rows in by_player.items():
             made = badge_of(rows, choices.get(player_id), prices, at)
-            if made is not None and (made["show_badge"] or made["show_title"]):
-                shown[player_id] = {"rank": made["tier"]["rank"] if made["show_badge"] else None, "stage": made["stage"], "title": made["title"] if made["show_title"] else None}
+            if made is None:
+                continue
+            active = bool(made["active"])
+            rank = made["tier"]["rank"] if (active and made["show_badge"]) else None
+            name_rank = made["tier"]["rank"] if made["show_badge"] else None
+            title = made["title"] if (active and made["show_title"]) else None
+            if rank is not None or name_rank is not None or title is not None:
+                shown[player_id] = {"rank": rank, "name_rank": name_rank, "stage": made["stage"], "title": title, "active": active}
         return shown
 
 
@@ -347,6 +359,16 @@ async def tint(player_id: int, what: str, on: bool) -> None:
         await session.commit()
 
 
+async def hide_title(session, player_id: int, *, creator: bool = False) -> None:
+    await session.execute(select(Player.id).where(Player.id == player_id).with_for_update())
+    choice = await session.get(BillingBadge, player_id)
+    if choice is not None:
+        choice.show_title = False
+        return
+    if creator or any(counted(row, now()) for row in await rows_of(session, player_id)):
+        session.add(BillingBadge(player_id=player_id, show_badge=True, show_title=False))
+
+
 async def wear(player_id: int, show_badge, show_title, title_offer, prices, creator: bool = False, creator_mark: dict | None = None) -> dict:
     async with AsyncSessionFactory() as session:
         rows = await rows_of(session, player_id)
@@ -357,6 +379,7 @@ async def wear(player_id: int, show_badge, show_title, title_offer, prices, crea
             raise Refused("none")
         if title_offer is not None and title_offer not in owned:
             raise Refused("unowned")
+        await session.execute(select(Player.id).where(Player.id == player_id).with_for_update())
         choice = await session.get(BillingBadge, player_id)
         if choice is None:
             choice = BillingBadge(player_id=player_id, show_badge=True, show_title=True)
@@ -559,7 +582,7 @@ def apply_invoice(row, invoice: dict, at: datetime) -> None:
         row.cancelled_at = cancelled or row.cancelled_at or at
     elif kind == "FAILED":
         row.state = "failed"
-    else:
+    elif row.state != "cancelled":
         row.state = "active"
     if expires is not None:
         row.paid_until = expires
@@ -740,8 +763,18 @@ async def cancel(player_id: int, provider) -> dict:
         rows = await rows_of(session, player_id)
         row = next((row for row in rows if row.state == "active" and row.invoice_id and has_access(row, at)), None)
         if row is None:
+            cancelled = next((item for item in rows if item.state == "cancelled" and has_access(item, at)), None)
+            if cancelled is not None:
+                return view(cancelled, at)
             raise Refused("none")
-        await provider.cancel(row.invoice_id, row.email)
+        try:
+            await provider.cancel(row.invoice_id, row.email)
+        except LavaError:
+            await refresh(row, provider)
+            if row.state != "cancelled":
+                raise
+            await session.commit()
+            return view(row, at)
         row.state, row.cancelled_at = "cancelled", at
         await session.commit()
         try:

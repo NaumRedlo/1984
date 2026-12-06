@@ -25,8 +25,8 @@ async def api(monkeypatch):
         calls.append((request.method, request.path, request.query.copy(), body, request.headers.get("X-Api-Key")))
         if "pages" in reply:
             return web.json_response(reply["pages"].pop(0))
-        if reply["status"] == 204:
-            return web.Response(status=204)
+        if reply.get("empty") or reply["status"] == 204:
+            return web.Response(status=reply["status"])
         return web.json_response(reply["body"], status=reply["status"], headers=reply.get("headers"))
 
     app = web.Application()
@@ -67,11 +67,12 @@ async def test_an_unsafe_checkout_reference_fails_before_any_request(api, ref):
     assert calls == []
 
 
-async def test_lookup_and_cancel_use_parent_contract_and_saved_email(api):
+@pytest.mark.parametrize("cancel_status", [200, 204])
+async def test_lookup_and_cancel_use_parent_contract_and_saved_email(api, cancel_status):
     client, calls, reply = api
     await client.invoice(INVOICE)
     await client.subscription(INVOICE)
-    reply["status"] = 204
+    reply.update(status=cancel_status, empty=True)
     await client.cancel_subscription(INVOICE, "buyer+tag@example.org")
     assert [(c[0], c[1]) for c in calls] == [
         ("GET", f"/api/v2/invoices/{INVOICE}"),

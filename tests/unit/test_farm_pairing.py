@@ -160,7 +160,7 @@ async def test_the_application_asks_and_is_told_a_code_and_a_link(farm):
     assert reply.status == 200
     said = await reply.json()
     assert len(said["code"]) == invites.CODE_LENGTH + 1 and "-" in said["code"]
-    assert said["link"] == f"https://t.me/osu1984bot?start=pair-{invites.tidy(said['code'])}"
+    assert not said.get("link")
     assert said["expires_in"] == int(pairing.GOOD_FOR)
 
     found = await pairing.describe(said["code"])
@@ -279,13 +279,13 @@ def allowed(monkeypatch):
 def _command(args):
     return types.SimpleNamespace(args=args)
 
-async def test_the_link_shows_a_card_naming_the_machine(allowed):
-    code = await pairing.start(MAC, "1.1.1.1")
+async def test_telegram_link_shows_the_account_to_connect(allowed):
+    code = await pairing.ask_telegram(23, "Alice", "1.1.1.1")
     message = _Message()
     await allowed.start_pairing(message, _command(f"pair-{code}"))
 
     text, kw = message.sent[-1]
-    assert MAC.name in text and "10 cores" in text and "0.11.0" in text
+    assert "Alice" in text
     buttons = [b.callback_data for row in kw["reply_markup"].inline_keyboard for b in row]
     assert buttons == [f"pair:yes:{code}", f"pair:no:{code}"]
 
@@ -312,23 +312,14 @@ async def test_a_group_is_not_where_this_happens(allowed):
     assert "reply_markup" not in kw
     assert (await pairing.describe(code)).linked_to is None
 
-async def test_yes_links_it_to_the_person_who_pressed(allowed):
+@pytest.mark.parametrize("answer", ["yes", "no"])
+async def test_telegram_cannot_confirm_or_cancel_osu_login(allowed, answer):
     code = await pairing.start(MAC, "1.1.1.1")
-    callback = _Callback(f"pair:yes:{code}")
+    callback = _Callback(f"pair:{answer}:{code}")
     await allowed.answer_pairing(callback)
+    assert (await pairing.describe(code)).linked_to is None
+    assert callback.answered[0][1].get("show_alert") is True
 
-    assert (await pairing.describe(code)).linked_to == 7
-    assert (await pairing.describe(code)).linked_name == "Naum R"
-    text, _ = callback.message.sent[-1]
-    assert MAC.name in text
-    assert callback.answered
-
-async def test_no_drops_it(allowed):
-    code = await pairing.start(MAC, "1.1.1.1")
-    callback = _Callback(f"pair:no:{code}")
-    await allowed.answer_pairing(callback)
-    assert await pairing.describe(code) is None
-    assert "Not added" in callback.message.sent[-1][0]
 
 async def test_a_press_from_somebody_not_allowed_changes_nothing(allowed):
     code = await pairing.start(MAC, "1.1.1.1")
@@ -341,7 +332,7 @@ async def test_a_press_from_somebody_not_allowed_changes_nothing(allowed):
 async def test_a_stale_yes_says_so_instead_of_pretending(allowed):
     callback = _Callback("pair:yes:22222222")
     await allowed.answer_pairing(callback)
-    assert "expired" in callback.message.sent[-1][0]
+    assert "expired" in callback.answered[-1][0][0]
 
 def test_the_pair_link_is_caught_before_the_plain_start():
     from bot.handlers.start import handlers

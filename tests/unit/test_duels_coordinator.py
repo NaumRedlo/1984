@@ -198,6 +198,9 @@ async def test_a_round_goes_from_challenge_to_an_official_point_through_bancho(f
     assert after["state"] == states.SELECTING
     assert after["rounds"][0]["winner"] == 1
     assert after["wins"][next(p["side"] for p in after["participants"] if p["player"] == 1)] == 1
+    assert await outbox.sweep(factory) == 1
+    assert any(picked in line and "one wins" in line and "Match score:" in line
+               and "Return to Dossier" in line for line in bancho.said)
 
 
 async def test_a_map_with_a_secondary_slot_is_offered_twice_and_counted_apart(factory):

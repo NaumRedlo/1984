@@ -90,6 +90,7 @@ async def setup(monkeypatch):
         return catalogue_rows()
 
     monkeypatch.setattr(catalogue, "_fetch", fetch)
+    monkeypatch.setattr(billing, "_prices", catalogue.prices)
     provider = Fake()
 
     async def guard(request):
@@ -359,8 +360,8 @@ async def test_cancelling_uses_the_first_invoice_and_the_saved_email_and_keeps_t
     assert response.status == 200
     shown = (await response.json())["subscription"]
     assert shown["state"] == "cancelled" and shown["access"] is True
+    assert (await client.post("/render/billing/cancel", headers=ONE)).status == 200
     assert provider.cancelled == [(FIRST, "buyer@example.org")]
-    assert (await client.post("/render/billing/cancel", headers=ONE)).status == 409
     assert (await client.post("/render/billing/cancel", headers={"X-Test-Owner": "2"})).status == 409
     assert (await client.post("/render/billing/cancel")).status == 401
 
@@ -378,6 +379,23 @@ async def test_a_cancel_the_provider_cannot_take_changes_nothing(setup):
     response = await client.post("/render/billing/cancel", headers=ONE)
     assert response.status == 502 and await response.json() == {"error": "payment provider unavailable"}
     assert (await rows(factory))[0].state == "active"
+
+
+async def test_cancellation_reconciles_a_lost_reply(setup):
+    client, provider, _ = setup
+    await pay(client)
+    provider.invoices[FIRST] = invoice()
+    await hook(client, event("payment.success"))
+
+    async def lost_reply(invoice_id, email):
+        provider.invoices[invoice_id] = invoice(sub="CANCELLED")
+        raise LavaError("connection closed")
+
+    provider.cancel = lost_reply
+    response = await client.post("/render/billing/cancel", headers=ONE)
+    assert response.status == 200
+    shown = (await response.json())["subscription"]
+    assert shown["state"] == "cancelled" and shown["access"]
 
 
 async def test_a_paid_subscription_blocks_a_second_one_until_it_ends(setup):
@@ -710,16 +728,16 @@ async def test_the_title_is_chosen_among_bought_tiers_and_both_marks_can_be_hidd
     assert (await client.post("/render/billing/badge", json={"show_badge": False})).status == 401
     seen = lambda: client.get("/render/billing/badges?players=1,2,77", headers={"X-Test-Owner": "2"})
     shown = (await (await seen()).json())["badges"]
-    assert shown == {"1": {"rank": 1, "stage": 1, "title": {"offer": OFFER, "name": "Plus", "rank": 0}}}
+    assert shown == {"1": {"rank": 1, "name_rank": 1, "stage": 1, "title": {"offer": OFFER, "name": "Plus", "rank": 0}, "active": True}}
     assert (await wear({"show_title": False})).status == 200
-    assert (await (await seen()).json())["badges"] == {"1": {"rank": 1, "stage": 1, "title": None}}
+    assert (await (await seen()).json())["badges"] == {"1": {"rank": 1, "name_rank": 1, "stage": 1, "title": None, "active": True}}
     assert (await wear({"show_badge": False})).status == 200
     assert (await (await seen()).json())["badges"] == {}, "with both hidden nobody is told anything"
     assert (await client.get("/render/billing/badges?players=x", headers=ONE)).status == 400
     assert (await client.get("/render/billing/badges?players=1")).status == 401
 
 
-async def test_the_badge_stays_after_the_subscription_ends(setup):
+async def test_former_subscriber_keeps_name_and_profile_colour_without_badge_or_sub_title(setup):
     client, provider, factory = setup
     await subscribed(client, provider)
     async with factory() as session:
@@ -732,7 +750,11 @@ async def test_the_badge_stays_after_the_subscription_ends(setup):
     assert body["subscription"]["access"] is False
     assert (body["badge"]["stage"], body["badge"]["active"], body["badge"]["tier"]["offer"]) == (3, False, OFFER)
     shown = (await (await client.get("/render/billing/badges?players=1", headers=ONE)).json())["badges"]
-    assert shown["1"]["stage"] == 3 and shown["1"]["rank"] == 0
+    assert shown["1"] == {"rank": None, "name_rank": 0, "stage": 3, "title": None, "active": False}
+    assert await billing.worn_mark(1) is None
+    assert await billing.worn_title(1) is None
+    assert await billing.palette_of(1, what="tint_cards") == {"rank": 0, "stage": 3}
+    assert await billing.palette_of(1, what="tint_titles") is None
 
 
 async def test_an_active_plan_without_an_end_from_lava_gets_one_and_counts_as_paid(setup):

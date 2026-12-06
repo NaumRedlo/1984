@@ -56,6 +56,8 @@ from db.migrations.add_teams import run_teams_migration
 from db.migrations.add_player_snapshots import run_player_snapshots_migration
 
 async def run_all_migrations(engine) -> None:
+    from db.migrations.add_duel_clients import run_duel_clients_migration
+    await run_duel_clients_migration(engine)
     if engine.dialect.name == "sqlite":
         await _sqlite_history(engine)
     await run_billing_change_migration(engine)

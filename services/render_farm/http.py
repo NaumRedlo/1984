@@ -488,7 +488,6 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.json_response({"error": "too many"}, status=429)
         return web.json_response({
             "code": invites.pretty(code),
-            "link": await pairing.link(code),
             "expires_in": int(pairing.GOOD_FOR),
             "osu": _osu_sign_in(),
         })
@@ -680,6 +679,17 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return None, True
         return chat_id, await _member(chat_id, telegram_id)
 
+    async def public_feed(request: web.Request) -> web.Response:
+        from db.database import AsyncSessionFactory
+
+        async with AsyncSessionFactory() as session:
+            shared = await gathered.gather_server_shared(session, 0)
+        body = {key: shared[key] for key in ("at", "week", "week_began", "live", "happened", "titles")}
+        authors = {event["who"] for event in body["live"] + body["happened"]}
+        body["people"] = [{key: person[key] for key in ("id", "osu_id", "name", "avatar") if key in person}
+                          for person in shared["people"] if person["id"] in authors]
+        return community_response(request, body)
+
     async def community(request: web.Request) -> web.Response:
         bad = await guard(request)
         if bad:
@@ -714,6 +724,9 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 body["group"], body["photo"] = await _chat_card(chat_id)
             except Exception as exc:
                 logger.info("chat %s is not reachable: %s", chat_id, exc)
+        return community_response(request, body)
+
+    def community_response(request, body):
         text = json.dumps(body)
         tag = _etag_of(body)
         if request.headers.get("If-None-Match") == tag:
@@ -1699,6 +1712,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         web.get("/render/me/chats", chats),
         web.get("/render/chat/{chat_id}/avatar", chat_avatar),
         web.get("/render/community", community),
+        web.get("/render/community/feed", public_feed),
         web.get("/render/community/person", someone),
         web.get("/render/maps/{beatmap}/board", map_board),
         web.get("/render/maps/{beatmap}/rivals", map_rivals),

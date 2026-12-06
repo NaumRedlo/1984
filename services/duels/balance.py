@@ -287,7 +287,7 @@ async def manual_finalize(factory, actor: int, duel_id: str, match_id: int, game
     async with factory() as session:
         role = await _allowed(session, actor, TECHNICAL_OPERATOR, owners)
         duel = await session.get(Duel, duel_id)
-        if duel is None or duel.state != states.VERIFYING:
+        if duel is None or duel.state != states.VERIFYING or duel.client != "stable":
             raise DuelError("INVALID_STATE")
         current = await session.scalar(select(DuelRound).where(DuelRound.duel_id == duel_id).order_by(DuelRound.ordinal.desc()))
         attempt = await session.scalar(select(DuelAttempt).where(DuelAttempt.round_id == current.id).order_by(DuelAttempt.attempt_no.desc()))

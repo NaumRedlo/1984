@@ -99,7 +99,7 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         opponent = said.get("opponent_id")
         if isinstance(opponent, bool) or not isinstance(opponent, int):
             raise web.HTTPBadRequest(text="opponent_id must be a number")
-        return await service.invite(factory_of(), player, opponent, _operation(request, said))
+        return await service.invite(factory_of(), player, opponent, _operation(request, said), client=said.get("client", "stable"))
 
     def on_duel(action):
         async def work(request, player, said):
@@ -198,6 +198,16 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
                               "outcome": duel.outcome_reason, "finished_at": service._stamp(duel.finalized_at),
                               "players": [{"player": p.player_id, "side": p.side} for p in people]})
         return {"duels": found}
+
+    async def archive_page(request, player, said):
+        from services.duels import archive
+        async with factory_of()() as session:
+            return await archive.page(session, request.query.get("before"))
+
+    async def archive_result(request, player, said):
+        from services.duels import archive
+        async with factory_of()() as session:
+            return await archive.result(session, request.match_info["duel_id"])
 
     async def give_feedback(duel_id, player, said, operation, version):
         from services.duels import balance
@@ -527,6 +537,13 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         reassess_published()
         return {"published": version}
 
+    async def reset_rating(request, player, said, owners):
+        from services.duels import balance, rating
+
+        await balance.require(factory_of(), player, ("OWNER",), owners)
+        count = await rating.reset_all(factory_of(), reason=said["reason"] or "admin_reset")
+        return {"reset": count}
+
     async def running(request, player, said):
         from services.duels import desk
 
@@ -548,7 +565,10 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         return {"seen": await notify.seen(factory_of(), player, ids)}
 
     async def enter(request, player, said):
-        return await service.enter_queue(factory_of(), player, _operation(request, said))
+        from utils.timeutils import utcnow
+
+        result = await service.enter_queue(factory_of(), player, _operation(request, said), client=said.get("client", "stable"))
+        return {**result, "server_time": service._stamp(utcnow())}
 
     async def leave(request, player, said):
         return await service.leave_queue(factory_of(), player, _operation(request, said))
@@ -566,7 +586,14 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
             return await series.view(session, duel, player)
 
     async def mine(request, player, said):
-        return {"duels": await service.mine(factory_of(), player), "queue": await service.queue_state(factory_of(), player)}
+        from utils.timeutils import utcnow
+
+        return {
+            "duels": await service.mine(factory_of(), player),
+            "queue": await service.queue_state(factory_of(), player),
+            "supported_clients": ["stable", "lazer"],
+            "server_time": service._stamp(utcnow()),
+        }
 
     async def events(request, player, said):
         after = request.query.get("after", "0")
@@ -580,6 +607,8 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         web.get("/render/duels", handler(mine)),
         web.get("/render/duels/notifications", handler(unread)),
         web.get("/render/duels/profile/me", handler(profile_me)),
+        web.get("/render/duels/archive", handler(archive_page)),
+        web.get("/render/duels/archive/{duel_id}", handler(archive_result)),
         web.get("/render/duels/history", handler(history)),
         web.get("/render/duels/running", handler(running)),
         web.get("/render/duels/roles/me", handler(roles_me)),
@@ -612,6 +641,7 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         web.post("/render/admin/duels/catalog/maps", handler(admin(catalog_add))),
         web.post("/render/admin/duels/{duel_id}/cancel", handler(admin(operator_cancel))),
         web.post("/render/admin/duels/{duel_id}/finalize", handler(admin(finalize))),
+        web.post("/render/admin/duels/rating/reset", handler(admin(reset_rating))),
         web.post("/render/duels/notifications/seen", handler(seen)),
         web.post("/render/duels/queue", handler(enter)),
         web.delete("/render/duels/queue", handler(leave)),

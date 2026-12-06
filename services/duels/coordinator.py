@@ -102,9 +102,26 @@ class Coordinator:
             "adopt_room": self.adopt_room,
             "verify_bonus": self.verify_bonus,
             "reinvite_room": self.reinvite_room,
+            "room_message": self.room_message,
         })
-        self.gateway.listen(self.heard)
-        self.gateway.listen(rooms.late_creations(self.factory, self.gateway))
+        if self.gateway is not None:
+            self.gateway.listen(self.heard)
+            self.gateway.listen(rooms.late_creations(self.factory, self.gateway))
+        self._install_lazer()
+
+    def _install_lazer(self) -> None:
+        from services.duels import lazer
+        for kind, stable in list(outbox.HANDLERS.items()):
+            async def dispatch(command, stable=stable, kind=kind):
+                async with self.factory() as session:
+                    duel = await session.get(Duel, command["payload"]["duel"])
+                if duel is not None and duel.client == "lazer" and kind != "generate_pool":
+                    await lazer.handle(self.factory, self.osu, kind, command)
+                elif self.gateway is not None or kind == "generate_pool":
+                    await stable(command)
+                else:
+                    raise NotYet("bancho_unavailable")
+            outbox.HANDLERS[kind] = dispatch
 
     async def _people(self, duel_id: str) -> list[tuple[DuelParticipant, Player]]:
         async with self.factory() as session:
@@ -169,6 +186,34 @@ class Coordinator:
                 room.capabilities = {"password": password}
         await self._control(match_id).setup(password, names)
         await series.room_ready(self.factory, duel_id)
+
+    async def room_message(self, command: dict[str, Any]) -> None:
+        payload = command["payload"]
+        room = await self._room(payload["duel"])
+        if room is None or room.match_id is None:
+            return
+        people = await self._people(payload["duel"])
+        names = {participant.player_id: player.osu_username for participant, player in people}
+        sides = {participant.side: player.osu_username for participant, player in people}
+        kind = payload["kind"]
+        if kind == "round":
+            winner = names.get(payload["winner"], "Player")
+            score = f"{sides.get('A', 'A')} {payload['wins_a']} - {payload['wins_b']} {sides.get('B', 'B')}"
+            instruction = "Match finished. Return to Dossier for the result." if payload["finished"] else "Return to Dossier for the next round."
+            message = f"{payload['slot']}: {winner} wins. Match score: {score}. {instruction}"
+        elif kind == "tie":
+            message = "Round tied. " + ("Match cancelled. Return to Dossier." if payload["cancelled"] else "The map will be replayed.")
+        elif kind == "invalid":
+            message = "Round could not be verified. " + ("Match cancelled. Return to Dossier." if payload["cancelled"] else "The map will be replayed.")
+        elif kind == "disconnect":
+            message = f"{names.get(payload['player'], 'A player')} disconnected. The match is paused; please reconnect."
+        else:
+            reason = payload.get("reason")
+            if reason == "surrender":
+                message = "A player surrendered. Return to Dossier for the result."
+            else:
+                message = "The match ended due to a technical interruption. Return to Dossier for details."
+        await self.gateway.say(f"#mp_{room.match_id}", message)
 
     async def reinvite_room(self, command: dict[str, Any]) -> None:
         duel_id = command["payload"]["duel"]

@@ -66,6 +66,21 @@ def automatic_choice(seed: str, turn_index: int, options: list[str]) -> str:
     digest = hashlib.sha256(f"{seed}:{turn_index}".encode()).digest()
     return sorted(options)[int.from_bytes(digest[:8], "big") % len(options)]
 
+async def round_results(session, duel_id: str, people: list[DuelParticipant]) -> list[dict[str, Any]]:
+    by_osu = {int(person.osu_user_id): person.player_id for person in people}
+    shown_rounds = []
+    for r in await _rounds(session, duel_id):
+        scores = {}
+        attempt = await _attempt(session, r.id)
+        if attempt is not None:
+            for score in (await session.scalars(select(DuelRoundScore).where(DuelRoundScore.attempt_id == attempt.id))).all():
+                player = by_osu.get(int(score.osu_user_id))
+                if player is not None:
+                    scores[str(player)] = {"score": int(score.score_v2), "accuracy": score.accuracy, "combo": score.max_combo}
+        shown_rounds.append({"ordinal": r.ordinal, "slot": r.slot, "state": r.state, "winner": r.winner_id, "ties": r.tie_count,
+                             "picked_by": r.selected_by, "scores": scores})
+    return shown_rounds
+
 async def view(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, Any]:
     found = await snapshot(session, duel, viewer_id)
     people = await _participants(session, duel.id)
@@ -98,25 +113,14 @@ async def view(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, Any]:
     room = await session.scalar(select(DuelRoom).where(DuelRoom.duel_id == duel.id, DuelRoom.status == "open").order_by(DuelRoom.id.desc()))
     mine = viewer_id is not None and any(person.player_id == viewer_id for person in people)
     found["room"] = None if room is None or not mine else {
-        "name": room.room_name, "match_id": room.match_id, "password": (room.capabilities or {}).get("password")}
+        "name": room.room_name, "match_id": abs(room.match_id) if duel.client == "lazer" and room.match_id is not None else room.match_id, "password": (room.capabilities or {}).get("password"),
+        "link": (room.capabilities or {}).get("link")}
     turns = await _turns(session, duel.id)
     extra = await session.scalar(select(DuelBonus).where(DuelBonus.duel_id == duel.id))
     found["bonus"] = None if extra is None else {"state": extra.state, "consents": extra.consents, "winner": extra.winner_id,
                                                   "scores": extra.scores}
     found["draft"] = [{"turn": t.turn_index, "type": t.type, "slot": t.slot, "by": t.actor_id, "automatic": t.automatic} for t in turns]
-    by_osu = {int(person.osu_user_id): person.player_id for person in people}
-    shown_rounds = []
-    for r in await _rounds(session, duel.id):
-        scores = {}
-        attempt = await _attempt(session, r.id)
-        if attempt is not None:
-            for score in (await session.scalars(select(DuelRoundScore).where(DuelRoundScore.attempt_id == attempt.id))).all():
-                player = by_osu.get(int(score.osu_user_id))
-                if player is not None:
-                    scores[str(player)] = {"score": int(score.score_v2), "accuracy": score.accuracy, "combo": score.max_combo}
-        shown_rounds.append({"ordinal": r.ordinal, "slot": r.slot, "state": r.state, "winner": r.winner_id, "ties": r.tie_count,
-                             "picked_by": r.selected_by, "scores": scores})
-    found["rounds"] = shown_rounds
+    found["rounds"] = await round_results(session, duel.id, people)
     me = _side_of(people, viewer_id) if viewer_id is not None else None
     actions = list(found["actions"])
     if duel.state in (states.DRAFTING, states.SELECTING) and me is not None:
@@ -128,6 +132,8 @@ async def view(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, Any]:
                                                                        DuelPoolDelivery.player_id == viewer_id))
         if delivered is not None and delivered.acknowledged_at is None:
             actions.append("pool_ack")
+    if duel.client == "lazer" and duel.state == states.WAITING_ROOM and me is not None:
+        actions.append("external_room")
     if duel.state == states.WAITING_READY and me is not None:
         actions.append("ready")
     if extra is not None and extra.state == "offered" and viewer_id is not None and viewer_id not in extra.consents and me:
@@ -139,12 +145,14 @@ async def view(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, Any]:
 
 async def _finish(step: Step, duel: Duel, people: list[DuelParticipant], winner: Optional[DuelParticipant], reason: str) -> None:
     duel.winner_id = winner.player_id if winner is not None else None
+    if reason != "played":
+        step.command(duel, "room_message", {"duel": duel.id, "kind": "technical", "reason": reason})
     from services.duels import portfolio, rating
     await rating.record(step.session, duel, people, reason, step.now)
     await step.session.flush()
     await portfolio.from_series(step.session, duel.id)
     rounds = await _rounds(step.session, duel.id)
-    offer = reason == "played" and all(r.slot != "TB" for r in rounds)
+    offer = duel.client != "lazer" and reason == "played" and all(r.slot != "TB" for r in rounds)
     step.keep_room = offer
     if duel.state != states.FINALIZING:
         await step.move(duel, states.FINALIZING, reason)
@@ -161,6 +169,7 @@ async def _technical(step: Step, duel: Duel, people: list[DuelParticipant], lose
         other = next(person for person in people if person.player_id != loser.player_id)
         await _finish(step, duel, people, other, reason)
         return
+    step.command(duel, "room_message", {"duel": duel.id, "kind": "technical", "reason": reason})
     event = await step.move(duel, states.CANCELLED, reason)
     step.notify(event, [person.player_id for person in people], {"kind": "cancelled", "duel": duel.id, "reason": reason})
 
@@ -379,7 +388,8 @@ async def pool_built(factory, duel_id: str, pool: Pool, catalog_version: str, an
                                                metrics_snapshot={"stars": candidate.stars, "cost": choice.cost, "parts": choice.parts, "source": candidate.source, "model": candidate.model_version},
                                                confidence=candidate.confidence, review_state=candidate.level))
             await step.move(duel, states.WAITING_ROOM)
-            step.command(duel, "open_room", {"duel": duel.id})
+            if duel.client != "lazer":
+                step.command(duel, "open_room", {"duel": duel.id})
         elif pool.status == "range_offered":
             event = await step.move(duel, states.RANGE_OFFERED, "range_offered")
             step.deadline(duel, "range_offer", PARAMETERS["range_offer_seconds"])
@@ -459,6 +469,16 @@ async def round_verdict(factory, duel_id: str, verdict: dict[str, Any], now: Opt
         state = verdict["state"]
         if state == "pending":
             return
+        if verdict.get("lazer_item") is not None:
+            from services.duels import verifier
+            item = verdict["lazer_item"]
+            game_id = -int(item["id"])
+            if not await verifier.bind(step.session, attempt.id, game_id):
+                return
+            evidence = await verifier.keep(step.session, -int(item["room_id"]),
+                                           {"id": game_id, "game": item})
+            evidence.source_version = "lazer-v1"
+            verdict["evidence"] = evidence.id
         for osu_id, score in (verdict.get("scores") or {}).items():
             detail = (verdict.get("details") or {}).get(osu_id) or {}
             step.session.add(DuelRoundScore(attempt_id=attempt.id, osu_user_id=int(osu_id), score_v2=int(score),
@@ -478,12 +498,17 @@ async def round_verdict(factory, duel_id: str, verdict: dict[str, Any], now: Opt
                 duel.wins_b += 1
             await step.emit(duel, "round", {"ordinal": current.ordinal, "slot": current.slot, "winner": winner.player_id,
                                             "wins": {"A": duel.wins_a, "B": duel.wins_b}})
+            step.command(duel, "room_message", {"duel": duel.id, "kind": "round", "winner": winner.player_id,
+                                                "slot": current.slot, "wins_a": duel.wins_a, "wins_b": duel.wins_b,
+                                                "finished": max(duel.wins_a, duel.wins_b) >= PARAMETERS["series_wins_required"]})
             await _next_round(step, duel, people)
             return
         if state == "tie":
             attempt.validity = "tie"
             current.tie_count += 1
             await step.emit(duel, "tie", {"ordinal": current.ordinal, "ties": current.tie_count})
+            step.command(duel, "room_message", {"duel": duel.id, "kind": "tie",
+                                                "cancelled": current.tie_count > PARAMETERS["max_tie_replays"]})
             if current.tie_count > PARAMETERS["max_tie_replays"]:
                 event = await step.move(duel, states.CANCELLED, "unresolved_tie")
                 step.notify(event, [p.player_id for p in people], {"kind": "cancelled", "duel": duel.id, "reason": "unresolved_tie"})
@@ -496,6 +521,7 @@ async def round_verdict(factory, duel_id: str, verdict: dict[str, Any], now: Opt
         attempt.validity = "invalid"
         attempt.invalid_reason = reason
         await step.emit(duel, "invalid", {"ordinal": current.ordinal, "reason": reason})
+        step.command(duel, "room_message", {"duel": duel.id, "kind": "invalid", "cancelled": bool(earlier)})
         if earlier:
             event = await step.move(duel, states.CANCELLED, "control_failure")
             step.notify(event, [p.player_id for p in people], {"kind": "cancelled", "duel": duel.id, "reason": "control_failure"})
@@ -520,9 +546,11 @@ async def player_lost(factory, duel_id: str, player_id: int, now: Optional[datet
             await step.move(duel, states.ABORTING, "disconnect")
             step.command(duel, "abort_round", {"duel": duel.id})
             step.deadline(duel, "aborting", PARAMETERS["recovery_seconds"])
+            step.command(duel, "room_message", {"duel": duel.id, "kind": "disconnect", "player": player_id})
             return
         if duel.state == states.STARTING:
             step.command(duel, "halt_start", {"duel": duel.id})
+        step.command(duel, "room_message", {"duel": duel.id, "kind": "disconnect", "player": player_id})
         duel.paused_from = duel.state
         duel.pause_reason = "disconnect"
         await step.move(duel, states.PAUSED, "disconnect")
@@ -633,6 +661,8 @@ async def on_deadline(step: Step, duel: Duel, kind: str) -> None:
     elif kind == "range_offer" and duel.state == states.RANGE_OFFERED:
         await _technical(step, duel, people, None, "range_declined")
 
+LAZER_LINK = re.compile(r"^(?:https?://osu\.ppy\.sh/multiplayer/rooms/)?(\d{1,12})/?$")
+
 MATCH_LINK = re.compile(r"^(?:https?://osu\.ppy\.sh/(?:community/matches|mp)/)?(\d{1,12})/?$")
 
 def match_of(said: str) -> Optional[int]:
@@ -642,18 +672,19 @@ def match_of(said: str) -> Optional[int]:
 async def external_room(factory, duel_id: str, actor_id: int, link: str, operation_id: str,
                         now: Optional[datetime] = None) -> dict[str, Any]:
     async def body(step, duel, me, people):
-        match_id = match_of(link)
+        match_id = (int(found.group(1)) if (found := LAZER_LINK.fullmatch(link.strip())) else None) if duel.client == "lazer" else match_of(link)
         if match_id is None:
             raise DuelError("ROOM_CONTROL_REQUIRED", await view(step.session, duel, actor_id))
         if duel.state != states.WAITING_ROOM:
             raise DuelError("INVALID_STATE", await view(step.session, duel, actor_id))
-        held = await step.session.scalar(select(DuelRoom).where(DuelRoom.match_id == match_id,
+        stored_id = -match_id if duel.client == "lazer" else match_id
+        held = await step.session.scalar(select(DuelRoom).where(DuelRoom.match_id == stored_id,
                                                                 DuelRoom.status.notin_(["closed", "released"])))
         if held is not None and held.duel_id != duel.id:
             raise DuelError("ROOM_CONTROL_REQUIRED", await view(step.session, duel, actor_id))
         if held is None:
-            held = DuelRoom(duel_id=duel.id, room_name=f"external {match_id}", match_id=match_id, channel=f"#mp_{match_id}",
-                            origin="external", status="proposed", capabilities={"confirmed": []}, created_at=step.now)
+            held = DuelRoom(duel_id=duel.id, room_name=f"external {match_id}", match_id=stored_id, channel=None if duel.client == "lazer" else f"#mp_{match_id}",
+                            origin="external", status="proposed", capabilities={"confirmed": [], **({"link": f"https://osu.ppy.sh/multiplayer/rooms/{match_id}"} if duel.client == "lazer" else {})}, created_at=step.now)
             step.session.add(held)
             await step.session.flush()
         confirmed = sorted(set((held.capabilities or {}).get("confirmed", [])) | {actor_id})
@@ -661,7 +692,14 @@ async def external_room(factory, duel_id: str, actor_id: int, link: str, operati
         await step.emit(duel, "external_room", {"match": match_id, "by": actor_id})
         if len(confirmed) == len(people) and held.status == "proposed":
             held.status = "checking"
-            step.command(duel, "adopt_room", {"duel": duel.id, "room": held.id})
+            if duel.client == "lazer":
+                held.status = "open"
+                await step.move(duel, states.ROOM_SETUP)
+                event = await step.move(duel, states.WAITING_PLAYERS)
+                step.deadline(duel, "room_join", PARAMETERS["room_join_seconds"])
+                step.notify(event, [p.player_id for p in people], {"kind": "room_ready", "duel": duel.id})
+            else:
+                step.command(duel, "adopt_room", {"duel": duel.id, "room": held.id})
     return await _act(factory, duel_id, actor_id, operation_id, "external_room", None, body, now)
 
 async def note(factory, duel_id: str, kind: str, payload: dict[str, Any], now: Optional[datetime] = None) -> None:

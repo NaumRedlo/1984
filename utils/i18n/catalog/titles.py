@@ -26,4 +26,5 @@ CATALOG = {
         "en": "Active title: <b>{name}</b> ({rarity}). Shown in cards.",
         "ru": "Активный титул: <b>{name}</b> ({rarity}). Виден в карточках.",
     },
+    "st.sub_rarity": {"en": "subscription", "ru": "подписка"},
 }

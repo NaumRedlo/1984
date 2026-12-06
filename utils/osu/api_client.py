@@ -910,6 +910,15 @@ class OsuApiClient:
         )
         return data.get("scores", []) if isinstance(data, dict) else []
 
+    async def get_lazer_room(self, room_id: int) -> Optional[Dict]:
+        return await self._make_request("GET", f"rooms/{room_id}")
+
+    async def get_lazer_events(self, room_id: int, after: Optional[int] = None, limit: int = 100) -> Optional[Dict]:
+        params = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        return await self._make_request("GET", f"rooms/{room_id}/events", params=params)
+
     async def get_match(self, match_id: int, after: Optional[int] = None, limit: Optional[int] = None) -> Optional[Dict]:
         params = {key: value for key, value in (("after", after), ("limit", limit)) if value is not None}
         return await self._make_request("GET", f"matches/{match_id}", params=params or None)

@@ -14,6 +14,7 @@ class Duel(Base):
 
     id = Column(String(36), primary_key=True, default=new_id)
     mode = Column(String(16), nullable=False)
+    client = Column(String(16), nullable=False, default="stable", server_default="stable")
     state = Column(String(24), nullable=False)
     state_version = Column(Integer, nullable=False, default=1)
     phase = Column(Integer, nullable=True, default=1)
@@ -67,6 +68,7 @@ class DuelQueueEntry(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     player_id = Column(Integer, ForeignKey("players.id"), nullable=False)
     mode = Column(String(16), nullable=False)
+    client = Column(String(16), nullable=False, default="stable", server_default="stable")
     enqueued_at = Column(DateTime, nullable=False, default=utcnow)
     heartbeat_at = Column(DateTime, nullable=False, default=utcnow)
     status = Column(String(16), nullable=False)

@@ -1,9 +1,9 @@
 {
   "actions": [
-    "surrender",
-    "ban"
+    "surrender"
   ],
   "bonus": null,
+  "client": "stable",
   "created_at": "2026-10-23T12:00:01Z",
   "deadlines": [
     {
@@ -13,7 +13,7 @@
   ],
   "draft": [],
   "finalized_at": null,
-  "id": "834f820e-31da-4fdf-ac50-4dbbdc58635d",
+  "id": "4ce531bd-b182-48e3-817d-da9381c395b0",
   "meeting": {
     "between": {
       "1": 0,
@@ -40,19 +40,19 @@
     {
       "accepted": true,
       "connection": "unknown",
-      "invited": false,
-      "name": "one",
-      "osu_user_id": 101,
-      "player": 1,
+      "invited": true,
+      "name": "two",
+      "osu_user_id": 102,
+      "player": 2,
       "side": "A"
     },
     {
       "accepted": true,
       "connection": "unknown",
-      "invited": true,
-      "name": "two",
-      "osu_user_id": 102,
-      "player": 2,
+      "invited": false,
+      "name": "one",
+      "osu_user_id": 101,
+      "player": 1,
       "side": "B"
     }
   ],

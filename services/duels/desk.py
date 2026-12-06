@@ -441,9 +441,11 @@ async def _stuck_detail(session, duel: Duel) -> dict[str, Any]:
                                                                .order_by(DuelAttempt.attempt_no.desc()).limit(1))
     events = (await session.scalars(select(DuelEvent).where(DuelEvent.duel_id == duel.id)
                                     .order_by(DuelEvent.sequence.desc()).limit(8))).all()
-    deadline = await session.scalar(select(DuelDeadline).where(DuelDeadline.duel_id == duel.id, DuelDeadline.processed_at.is_(None))
+    deadline = await session.scalar(select(DuelDeadline).where(DuelDeadline.duel_id == duel.id, DuelDeadline.phase == (duel.phase or 0),
+                                                               DuelDeadline.processed_at.is_(None))
                                     .order_by(DuelDeadline.expires_at).limit(1))
     return {
+        "client": duel.client,
         "room": {"match_id": room.match_id, "name": room.room_name, "status": room.status} if room is not None else None,
         "round": {"ordinal": played.ordinal, "slot": played.slot, "state": played.state, "beatmap_id": beatmap, "title": title,
                   "attempt": attempt or 1, "ties": played.tie_count}

@@ -20,8 +20,7 @@ from db.models.user import User
 from services.leaderboard.snapshots import ensure_player_snapshots
 from services.render_farm import billing, community, events, http, invites, players, subscriptions
 from tasks.live_tracker import HOT_SECONDS, LiveTracker
-
-NOW = datetime(2026, 12, 1, 15, 0)
+from utils.timeutils import utcnow
 
 
 @pytest_asyncio.fixture
@@ -61,7 +60,7 @@ class _FakeOsu:
             "is_online": True,
             "grade_counts": {"a": 10, "s": 20, "sh": 5, "ss": 2, "ssh": 1},
             "join_date": "2020-01-01T00:00:00+00:00",
-            "last_visit": "2026-12-01T14:00:00+00:00",
+            "last_visit": (utcnow() - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
             "country_name": "Russia",
             "total_score": 123456789,
         }
@@ -71,6 +70,7 @@ class _FakeOsu:
 
 
 async def test_osu_only_player_gets_snapshots_history_card_and_server_feed(factory, monkeypatch):
+    now = utcnow().replace(microsecond=0)
     monkeypatch.setattr(http, "RENDER_WORKER_TOKEN", "shared-secret")
     osu = _FakeOsu()
     monkeypatch.setattr(http, "_osu", osu)
@@ -80,13 +80,13 @@ async def test_osu_only_player_gets_snapshots_history_card_and_server_feed(facto
             chat_id=-1001, telegram_id=7, osu_username="tg_player", osu_user_id=700,
             player_pp=8000, global_rank=15000, country="RU", accuracy=98.1, play_count=5000,
             play_time=36000, ranked_score=5_000_000, total_hits=1_000_000,
-            best_scores_baseline_at=NOW - timedelta(days=20),
+            best_scores_baseline_at=now - timedelta(days=20),
         )
         osu_only = Player(
             osu_user_id=800, telegram_id=None, osu_username="dossier_only",
             player_pp=6500, global_rank=21000, country="DE", accuracy=97.5, play_count=3000,
             play_time=18000, ranked_score=2_000_000, total_hits=600_000,
-            best_scores_baseline_at=NOW - timedelta(days=20),
+            best_scores_baseline_at=now - timedelta(days=20),
         )
         other_osu = Player(
             osu_user_id=900, telegram_id=None, osu_username="second_dossier",
@@ -98,23 +98,23 @@ async def test_osu_only_player_gets_snapshots_history_card_and_server_feed(facto
         s.add_all([
             RenderWorkerToken(digest="1" * 64, player_id=osu_only.id),
             RenderWorkerToken(digest="2" * 64, player_id=other_osu.id),
-            UserTitleProgress(player_id=osu_only.id, title_code="wysi", current_value=1, unlocked=True, unlocked_at=NOW - timedelta(hours=2)),
+            UserTitleProgress(player_id=osu_only.id, title_code="wysi", current_value=1, unlocked=True, unlocked_at=now - timedelta(hours=2)),
             UserMapAttempt(player_id=osu_only.id, score_id=901, beatmap_id=55, pp=340.0, accuracy=99.1, rank="S",
                            mods="HD", artist="Camellia", title="Exit", version="Extra",
-                           played_at=NOW - timedelta(minutes=5), passed=True),
+                           played_at=now - timedelta(minutes=5), passed=True),
             UserBestScore(player_id=osu_only.id, score_id=902, beatmap_id=56, pp=380.0, accuracy=98.9, rank="S",
                           mods="HD", artist="xi", title="Blue Zenith", version="Four Dimensions",
-                          created_at=NOW - timedelta(hours=1)),
+                          created_at=now - timedelta(hours=1)),
         ])
         await s.commit()
         osu_only_id, other_osu_id = osu_only.id, other_osu.id
 
         # Daily player snapshots cover both Telegram and osu!-only players
-        captured = await ensure_player_snapshots(s, now=NOW - timedelta(days=2))
+        captured = await ensure_player_snapshots(s, now=now - timedelta(days=2))
         assert captured == 3
         osu_only.player_pp = 6700
         osu_only.global_rank = 20100
-        captured_today = await ensure_player_snapshots(s, now=NOW)
+        captured_today = await ensure_player_snapshots(s, now=now)
         assert captured_today == 3
         await s.commit()
 
@@ -161,6 +161,26 @@ async def test_osu_only_player_gets_snapshots_history_card_and_server_feed(facto
         invites.forget(invites.digest(tok_b))
 
 
+async def test_guest_feed_is_public_and_contains_only_event_authors(factory, monkeypatch):
+    snapshot = {"at": 1, "week": 1, "week_began": 0, "live": [{"who": 4}], "happened": [], "titles": [],
+                "people": [{"id": 4, "name": "author", "osu_id": 12, "avatar": "avatar", "you": True},
+                           {"id": 8, "name": "bystander"}]}
+    gather = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(community, "gather_server_shared", gather)
+    app = web.Application()
+    app.add_routes(http.make_routes())
+    async with TestClient(TestServer(app)) as client:
+        response = await client.get("/render/community/feed?chat=-100")
+        assert response.status == 200
+        data = await response.json()
+        assert data["live"] == [{"who": 4}]
+        assert data["people"] == [{"id": 4, "name": "author", "osu_id": 12, "avatar": "avatar"}]
+        assert "chat" not in data and "me" not in data
+        assert gather.await_args.args[1:] == (0,) and not gather.await_args.kwargs
+        again = await client.get("/render/community/feed", headers={"If-None-Match": response.headers["ETag"]})
+        assert again.status == 304
+
+
 async def test_wearing_a_title_syncs_across_player_and_all_chat_rows(factory):
     async with factory() as s:
         u1 = User(chat_id=-1001, telegram_id=7, osu_username="Naum", osu_user_id=70)
@@ -168,7 +188,7 @@ async def test_wearing_a_title_syncs_across_player_and_all_chat_rows(factory):
         s.add_all([u1, u2])
         await s.flush()
         pid = u1.player_id
-        s.add(UserTitleProgress(player_id=pid, title_code="wysi", current_value=1, unlocked=True, unlocked_at=NOW))
+        s.add(UserTitleProgress(player_id=pid, title_code="wysi", current_value=1, unlocked=True, unlocked_at=utcnow()))
         await s.commit()
 
         assert await community.wear(s, 0, None, "wysi", player_id=pid) == community.WORN

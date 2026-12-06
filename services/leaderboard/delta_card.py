@@ -62,6 +62,21 @@ def active_title(code: str | None, lang: str):
         return "", None
     return td.name_for(lang.lower()), td.color
 
+
+def _row_title(row: dict, lang: str):
+    sub = row.get("sub_title")
+    if isinstance(sub, dict) and (sub.get("name") or "").strip():
+        from services.render_farm.billing import tier_name
+        label = tier_name(sub["name"], lang)
+        rank = sub.get("rank")
+        if rank is not None:
+            from services.image.tint import title_colour
+            palette = {"rank": int(rank), "stage": int(sub.get("stage") or 1)}
+            return label, title_colour(palette), palette
+        return label, None, None
+    label, color = active_title(row.get("active_title_code"), lang)
+    return label, color, row.get("title_palette")
+
 def period_label(period_key: str, lang: str) -> str:
     start, end = period_bounds_msk(period_key)
     months = _MONTHS_RU if lang.startswith("ru") else _MONTHS_EN
@@ -77,7 +92,7 @@ def build_absolute_payload(board: dict, lang: str) -> dict:
 
     def label_row(row: dict) -> dict:
         out = dict(row)
-        out["title_label"], out["title_color"] = active_title(row.get("active_title_code"), lang)
+        out["title_label"], out["title_color"], out["title_palette"] = _row_title(row, lang)
         out["value_label"] = row.get("value_label") or ""
         out["sub_label"] = row.get("sub_label") or ""
         return out
@@ -104,7 +119,7 @@ def build_payload(board: dict, lang: str) -> dict:
 
     def label_row(row: dict) -> dict:
         out = dict(row)
-        out["title_label"], out["title_color"] = active_title(row.get("active_title_code"), lang)
+        out["title_label"], out["title_color"], out["title_palette"] = _row_title(row, lang)
         out["value_label"] = format_delta(key, row.get("delta", 0.0), lang)
         out["sub_label"] = format_absolute(key, row.get("absolute", 0.0), lang)
         gap = row.get("gap_to_next")

@@ -10,13 +10,17 @@ EVERY = 1.0
 async def run(shutdown_event: asyncio.Event, osu=None, bot=None) -> None:
     from db.database import AsyncSessionFactory
     from services.duels import live
+    from services.render_farm import events
 
     live.hub.announce = _announce
     helpers = [asyncio.create_task(live.hub.run(AsyncSessionFactory, shutdown_event))]
     gateway = _bancho(AsyncSessionFactory, osu, live.hub)
     if gateway is not None:
         helpers.append(asyncio.create_task(gateway.run(shutdown_event)))
-    helpers.append(asyncio.create_task(_matching(AsyncSessionFactory, shutdown_event, live.hub.present)))
+    if osu is not None:
+        helpers.append(asyncio.create_task(_lazer(AsyncSessionFactory, shutdown_event, osu)))
+    present = lambda player_id: live.hub.present(player_id) or events.hub.connected(player_id)
+    helpers.append(asyncio.create_task(_matching(AsyncSessionFactory, shutdown_event, present)))
     helpers.append(asyncio.create_task(_training(AsyncSessionFactory, shutdown_event)))
     helpers.append(asyncio.create_task(_hunting(AsyncSessionFactory, shutdown_event, osu)))
     try:
@@ -39,6 +43,11 @@ def _bancho(factory, osu, hub):
 
     if not BANCHO_USERNAME or not BANCHO_IRC_PASSWORD or osu is None:
         logger.info("duels run without Bancho: BANCHO_USERNAME or BANCHO_IRC_PASSWORD is not set")
+        if osu is not None:
+            coordinator = Coordinator(factory, None, osu, room_limit=DUEL_CREATED_ROOM_LIMIT)
+            coordinator.present = hub.present
+            coordinator.witness = hub.witnessed
+            coordinator.install()
         return None
     gateway = Gateway(BANCHO_USERNAME, BANCHO_IRC_PASSWORD, lambda: TcpTransport(BANCHO_HOST, BANCHO_PORT))
     coordinator = Coordinator(factory, gateway, osu, room_limit=DUEL_CREATED_ROOM_LIMIT)
@@ -67,8 +76,12 @@ async def _sweep(factory, shutdown_event: asyncio.Event, send=None) -> None:
         except asyncio.TimeoutError:
             pass
         try:
+            from config.settings import DUEL_WEEKLY_RATING_RESET
+
             await deadlines.sweep(factory)
             await outbox.sweep(factory)
+            if DUEL_WEEKLY_RATING_RESET:
+                await rating.reset_weekly(factory)
             await rating.sweep(factory)
             if send is not None:
                 await notify.deliver(factory, send, get_language)
@@ -92,7 +105,7 @@ async def deliver_notices(shutdown_event: asyncio.Event, bot) -> None:
         except Exception as exc:
             logger.error("the duel notices stumbled: %s", exc, exc_info=True)
 
-MATCH_EVERY = 5.0
+MATCH_EVERY = 2.0
 
 async def _matching(factory, shutdown_event: asyncio.Event, present) -> None:
     from services.duels import matchmaker
@@ -104,6 +117,7 @@ async def _matching(factory, shutdown_event: asyncio.Event, present) -> None:
         except asyncio.TimeoutError:
             pass
         try:
+            await matchmaker.evict_stale(factory, present)
             while await matchmaker.offer(factory, present) is not None:
                 pass
         except Exception as exc:
@@ -161,3 +175,16 @@ async def _hunting(factory, shutdown_event: asyncio.Event, osu) -> None:
         except Exception as exc:
             logger.error("Kamerton's map hunt stumbled: %s", exc, exc_info=True)
         turn += 1
+
+async def _lazer(factory, shutdown_event: asyncio.Event, osu) -> None:
+    from services.duels import lazer
+    while not shutdown_event.is_set():
+        try:
+            await asyncio.wait_for(shutdown_event.wait(), timeout=EVERY)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            await lazer.poll(factory, osu)
+        except Exception as exc:
+            logger.error("lazer room polling stumbled: %s", exc, exc_info=True)

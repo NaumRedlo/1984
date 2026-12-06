@@ -302,6 +302,68 @@ async def test_a_title_is_worn_and_taken_off_from_the_app(served, factory):
     got = await (await client.get("/render/community", headers=mine)).json()
     assert got["me"]["title"] == "wysi"
 
+async def test_bot_and_dossier_share_the_active_title(served, factory, monkeypatch):
+    from bot.handlers.titles import handlers
+    from db.models.billing import BillingSubscription
+    from services.render_farm import billing, subscriptions
+
+    monkeypatch.setattr(billing, "AsyncSessionFactory", factory)
+    monkeypatch.setattr(subscriptions, "AsyncSessionFactory", factory)
+
+    async def prices():
+        return ()
+
+    monkeypatch.setattr(billing, "_prices", prices)
+    monkeypatch.setattr(billing.shared_catalogue(), "prices", prices)
+    user_id, _, _ = await _seed(factory)
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        player_id = user.player_id
+        at = subscriptions.now()
+        session.add(BillingSubscription(
+            id="gift", player_id=player_id, plan_key="grant-tier4:RUB:MONTHLY",
+            title="Член Президиума", name="Член Президиума", amount="0", currency="RUB",
+            periodicity="MONTHLY", email="", state="cancelled", created_at=at,
+            paid_until=at + timedelta(days=30), cancelled_at=at, bonus_seconds=0,
+        ))
+        await session.commit()
+
+    async def available_user(session, **kwargs):
+        return await session.get(User, user_id)
+
+    async def language(_):
+        return "ru"
+
+    answers = []
+
+    async def answer(text, **kwargs):
+        answers.append(text)
+
+    monkeypatch.setattr(handlers, "require_registered_user", available_user)
+    monkeypatch.setattr(handlers, "get_language", language)
+    message = types.SimpleNamespace(from_user=types.SimpleNamespace(id=7), answer=answer)
+    client, mine = served
+
+    async def public_badge():
+        reply = await client.get(f"/render/billing/badges?players={player_id}", headers=mine)
+        assert reply.status == 200
+        return (await reply.json())["badges"][str(player_id)]
+
+    assert (await public_badge())["title"]["offer"] == "grant-tier4"
+    reply = await client.post("/render/me/title", json={"chat": CHAT, "code": "wysi"}, headers=mine)
+    assert reply.status == 200
+    assert await public_badge() == {"rank": 4, "name_rank": 4, "stage": 1, "title": None, "active": True}
+
+    await handlers.set_title_cmd(message, types.SimpleNamespace(args="Член Президиума"), CHAT)
+    assert (await public_badge())["title"]["offer"] == "grant-tier4"
+    assert "Член Президиума" in answers[-1]
+
+    await handlers.set_title_cmd(message, types.SimpleNamespace(args="снять"), CHAT)
+    assert await public_badge() == {"rank": 4, "name_rank": 4, "stage": 1, "title": None, "active": True}
+    reply = await client.get("/render/community", headers=mine)
+    assert reply.status == 200 and (await reply.json())["me"]["title"] is None
+
+
 async def test_only_an_unlocked_real_title_can_be_worn(served, factory):
     await _seed(factory)
     client, mine = served

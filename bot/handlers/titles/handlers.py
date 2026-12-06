@@ -219,14 +219,19 @@ async def _unlocked_codes(session, player_id: Optional[int]) -> set:
     rows = await session.execute(
         select(UserTitleProgress.title_code).where(
             UserTitleProgress.player_id == player_id,
-            UserTitleProgress.unlocked == True,
+            UserTitleProgress.unlocked.is_(True),
         )
     )
     return {r[0] for r in rows.all()}
 
 @router.message(TextTriggerFilter("st"))
 async def set_title_cmd(message: types.Message, trigger_args: TriggerArgs = None, tenant_chat_id=None):
-    lang = (await get_language(message.from_user.id)).lower() if message.from_user else "en"
+    from services.render_farm import billing, subscriptions
+    from services.render_farm.community import WORN, wear_profile_title
+    from services.render_farm.videos import player_of
+
+    tg_id = message.from_user.id if message.from_user else None
+    lang = (await get_language(tg_id)).lower() if tg_id else "en"
     arg = (trigger_args.args or "").strip() if trigger_args else ""
     async with get_db_session() as session:
         user = await require_registered_user(session, message=message, tenant_chat_id=tenant_chat_id)
@@ -236,31 +241,79 @@ async def set_title_cmd(message: types.Message, trigger_args: TriggerArgs = None
             await message.answer(t("st.usage", lang), parse_mode="HTML")
             return
 
+        player = await player_of(session, tg_id)
         if arg.lower() in ("off", "none", "clear", "снять", "-", "—"):
-            user.active_title_code = None
-            await session.commit()
+            await wear_profile_title(session, user, None, billing_player=player)
             await message.answer(t("st.cleared", lang))
             return
+
+        badge, is_creator = await billing.badge_for(player)
         unlocked = await _unlocked_codes(session, user.player_id)
         ql = arg.lower()
-        matches = [(c, TITLE_REGISTRY[c]) for c in TITLE_REGISTRY
-                   if c in unlocked and any(ql in n for n in _names_of(TITLE_REGISTRY[c]))]
-        exact = [m for m in matches if ql in _names_of(m[1])]
+        sub_matches = []
+        if badge and player is not None:
+            for entry in badge.get("owned") or []:
+                offer = entry.get("offer")
+                name = (entry.get("name") or "").strip()
+                if not offer or not name:
+                    continue
+                aliases = _sub_names_of(entry, billing.tier_name)
+                if any(ql in n for n in aliases):
+                    sub_matches.append(("sub", offer, entry, aliases))
+
+        ach_matches = [
+            ("ach", c, TITLE_REGISTRY[c], _names_of(TITLE_REGISTRY[c]))
+            for c in TITLE_REGISTRY
+            if c in unlocked and any(ql in n for n in _names_of(TITLE_REGISTRY[c]))
+        ]
+        matches = sub_matches + ach_matches
+        exact = [m for m in matches if ql in m[3]]
         if exact:
             matches = exact
         if not matches:
             await message.answer(t("st.not_found", lang, query=escape_html(arg)), parse_mode="HTML")
             return
         if len(matches) > 1:
-            names = ", ".join(td.name_for(lang) for _, td in matches[:8])
+            names = ", ".join(
+                billing.tier_name(item["name"], lang) if kind == "sub" else item.name_for(lang)
+                for kind, _, item, _ in matches[:8]
+            )
             await message.answer(t("st.ambiguous", lang, names=escape_html(names)), parse_mode="HTML")
             return
-        code, td = matches[0]
-        user.active_title_code = code
-        await session.commit()
+
+        kind, key, item, _ = matches[0]
+        if kind == "sub":
+            try:
+                worn = await subscriptions.wear(
+                    player.id, None, True, key, await billing._prices(),
+                    creator=is_creator, creator_mark=billing.CREATOR_MARK,
+                )
+            except subscriptions.Refused:
+                await message.answer(t("st.not_found", lang, query=escape_html(arg)), parse_mode="HTML")
+                return
+            label = billing.tier_name((worn.get("title") or {}).get("name") or item["name"], lang)
+            await message.answer(
+                t("st.set", lang, name=escape_html(label), rarity=t("st.sub_rarity", lang)),
+                parse_mode="HTML",
+            )
+            return
+
+        if await wear_profile_title(session, user, key, billing_player=player) != WORN:
+            await message.answer(t("st.not_found", lang, query=escape_html(arg)), parse_mode="HTML")
+            return
         await message.answer(
-            t("st.set", lang, name=escape_html(td.name_for(lang)), rarity=td.rarity_label_for(lang)),
-            parse_mode="HTML")
+            t("st.set", lang, name=escape_html(item.name_for(lang)), rarity=item.rarity_label_for(lang)),
+            parse_mode="HTML",
+        )
+
+
+def _sub_names_of(entry: dict, tier_name_fn) -> set[str]:
+    raw = (entry.get("name") or "").strip()
+    names = {raw.lower(), tier_name_fn(raw, "ru").lower(), tier_name_fn(raw, "en").lower()}
+    if entry.get("offer"):
+        names.add(str(entry["offer"]).lower())
+    return {n for n in names if n}
+
 
 def _names_of(td) -> set[str]:
     return {n.lower() for n in (td.name, td.name_ru, td.code) if n}

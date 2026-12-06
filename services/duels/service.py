@@ -112,6 +112,7 @@ async def snapshot(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, A
         "id": duel.id,
         "viewer": viewer_id,
         "mode": duel.mode,
+        "client": duel.client,
         "state": duel.state,
         "version": duel.state_version,
         "rules": duel.rules_version,
@@ -179,8 +180,10 @@ async def _locked(step: Step, duel_id: str, expected_version: Optional[int], com
             raise DuelError("VERSION_CONFLICT", await snapshot(step.session, duel, step.actor_id))
     return duel, me, people
 
-async def invite(factory, actor_id: int, opponent_id: int, operation_id: str, now: Optional[datetime] = None) -> dict[str, Any]:
+async def invite(factory, actor_id: int, opponent_id: int, operation_id: str, now: Optional[datetime] = None, client: str = "stable") -> dict[str, Any]:
     async def body(step: Step) -> dict[str, Any]:
+        if client not in ("stable", "lazer"):
+            raise DuelError("INVALID_STATE")
         if actor_id == opponent_id:
             raise DuelError("SELF_CHALLENGE")
         players = {row.id: row for row in (await step.session.scalars(
@@ -195,7 +198,7 @@ async def invite(factory, actor_id: int, opponent_id: int, operation_id: str, no
         )
         if pending is not None:
             raise DuelError("ALREADY_INVITED")
-        duel = Duel(mode="direct", state=states.INVITED, state_version=1, phase=1, rules_version=RULES_VERSION,
+        duel = Duel(mode="direct", client=client, state=states.INVITED, state_version=1, phase=1, rules_version=RULES_VERSION,
                     seed=secrets.token_hex(32), created_by=actor_id, created_at=step.now, updated_at=step.now)
         step.session.add(duel)
         await step.session.flush()
@@ -312,8 +315,10 @@ async def cancel(factory, duel_id: str, reason: str, now: Optional[datetime] = N
             return await snapshot(session, duel, None)
 
 async def enter_queue(factory, actor_id: int, operation_id: str, mode: str = "rated",
-                      now: Optional[datetime] = None) -> dict[str, Any]:
+                      now: Optional[datetime] = None, client: str = "stable") -> dict[str, Any]:
     async def body(step: Step) -> dict[str, Any]:
+        if client not in ("stable", "lazer"):
+            raise DuelError("INVALID_STATE")
         if mode not in MODES or mode == "direct":
             raise DuelError("INVALID_STATE")
         player = await step.session.get(Player, actor_id)
@@ -323,7 +328,7 @@ async def enter_queue(factory, actor_id: int, operation_id: str, mode: str = "ra
         if lease is not None and lease.kind == "queue":
             waiting = await step.session.scalar(select(DuelQueueEntry).where(
                 DuelQueueEntry.player_id == actor_id, DuelQueueEntry.status == "waiting").order_by(DuelQueueEntry.id.desc()))
-            if waiting is not None:
+            if waiting is not None and waiting.client == client:
                 waiting.heartbeat_at = step.now
                 return {"queue": _queue_view(waiting)}
             await step.session.delete(lease)
@@ -338,7 +343,7 @@ async def enter_queue(factory, actor_id: int, operation_id: str, mode: str = "ra
             DuelQueueEntry.player_id == actor_id, DuelQueueEntry.status.in_(["waiting", "offered"])))).all():
             previous.status = "left"
             previous.left_at = step.now
-        entry = DuelQueueEntry(player_id=actor_id, mode=mode, enqueued_at=step.now, heartbeat_at=step.now, status="waiting")
+        entry = DuelQueueEntry(player_id=actor_id, mode=mode, client=client, enqueued_at=step.now, heartbeat_at=step.now, status="waiting")
         step.session.add(entry)
         await step.session.flush()
         return {"queue": _queue_view(entry)}
@@ -346,14 +351,18 @@ async def enter_queue(factory, actor_id: int, operation_id: str, mode: str = "ra
     return await _run(factory, operation_id, actor_id, "enter_queue", body, now)
 
 def _queue_view(entry: DuelQueueEntry) -> dict[str, Any]:
-    return {"mode": entry.mode, "since": _stamp(entry.enqueued_at), "status": entry.status}
+    return {"mode": entry.mode, "client": entry.client, "since": _stamp(entry.enqueued_at), "status": entry.status}
 
 async def queue_state(factory, actor_id: int) -> Optional[dict[str, Any]]:
     async with factory() as session:
         entry = await session.scalar(select(DuelQueueEntry).join(DuelLease, DuelLease.player_id == DuelQueueEntry.player_id)
             .where(DuelQueueEntry.player_id == actor_id, DuelQueueEntry.status == "waiting", DuelLease.kind == "queue")
             .order_by(DuelQueueEntry.id.desc()))
-        return _queue_view(entry) if entry is not None else None
+        if entry is None:
+            return None
+        entry.heartbeat_at = utcnow()
+        await session.commit()
+        return _queue_view(entry)
 
 async def leave_queue(factory, actor_id: int, operation_id: str, now: Optional[datetime] = None) -> dict[str, Any]:
     async def body(step: Step) -> dict[str, Any]:

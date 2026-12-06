@@ -127,3 +127,43 @@ async def test_a_meeting_shows_both_records_and_what_happened_between_them(facto
     assert (shown["players"]["2"]["won"], shown["players"]["2"]["lost"]) == (1, 2)
     assert shown["between"] == {"1": 1, "2": 1}
     assert shown["players"]["1"]["rating"] is None
+
+
+async def test_weekly_reset_clears_glicko_and_pending_results_once_per_week_while_keeping_duels(factory):
+    for number in range(5):
+        await _series(factory, number, 1, 2, 1, at=NOW + timedelta(hours=number))
+    after_cal = NOW + timedelta(hours=6)
+    await rating.sweep(factory, after_cal)
+    before = await rating.standing(factory, 1, after_cal)
+    assert not before["calibrating"] and before["rating"] is not None
+
+    # First check in the same week records baseline without wiping fresh ratings.
+    assert await rating.reset_weekly(factory, after_cal) == 0
+    assert not (await rating.standing(factory, 1, after_cal))["calibrating"]
+
+    # Record an unprocessed game right before the week rolls over.
+    await _series(factory, 99, 1, 2, 1, at=after_cal + timedelta(minutes=10))
+
+    # Next Monday UTC triggers weekly reset once and is idempotent on retries.
+    next_week = rating.next_week_start(after_cal) + timedelta(minutes=1)
+    assert await rating.reset_weekly(factory, next_week) == 2
+    assert await rating.reset_weekly(factory, next_week + timedelta(hours=2)) == 0
+
+    # Sweep after reset must not replay old pre-reset games onto reset ratings.
+    assert await rating.sweep(factory, next_week + timedelta(hours=3)) == 0
+    after = await rating.standing(factory, 1, next_week + timedelta(hours=3))
+    assert after["calibrating"] and after["played"] == 0 and after["rating"] is None and after["provisional"] == round(glicko.START_RATING)
+
+    # Duel archive / history remains untouched.
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Duel)) == 6
+        assert await session.scalar(select(func.count()).select_from(DuelRatingResult).where(DuelRatingResult.processed_at.is_(None))) == 0
+
+
+async def test_manual_reset_all_resets_ratings_immediately(factory):
+    await _series(factory, 1, 1, 2, 1)
+    later = rating.period_end(rating.period_of(NOW)) + timedelta(seconds=1)
+    await rating.sweep(factory, later)
+    assert (await rating.standing(factory, 1, later))["provisional"] > 1500
+    assert await rating.reset_all(factory, later + timedelta(minutes=5), reason="test") == 2
+    assert (await rating.standing(factory, 1, later + timedelta(minutes=5)))["provisional"] == round(glicko.START_RATING)

@@ -68,7 +68,7 @@ async def test_the_longest_waiting_player_is_offered_a_close_opponent(factory):
 async def test_absent_players_are_not_matched(factory):
     await _queue(factory, 1, NOW)
     await _queue(factory, 2, NOW)
-    assert await matchmaker.offer(factory, present=lambda player: player != 2, now=NOW) is None
+    assert await matchmaker.offer(factory, present=lambda player: player != 2, now=NOW + timedelta(seconds=21)) is None
 
 async def test_both_confirm_and_the_duel_starts_building_its_pool(factory):
     await _queue(factory, 1, NOW)
@@ -121,6 +121,7 @@ async def test_a_third_rated_meeting_within_a_day_is_not_arranged(factory):
     await _queue(factory, 1, NOW)
     await _queue(factory, 2, NOW)
     assert await matchmaker.offer(factory, now=NOW) is None
+    assert await matchmaker.offer(factory, now=NOW + timedelta(minutes=11)) is None
     await _queue(factory, 3, NOW)
     assert await matchmaker.offer(factory, now=NOW) is not None
 
@@ -193,3 +194,63 @@ async def test_orphan_queue_rows_do_not_block_a_valid_pair(factory):
     assert duel_id is not None
     async with factory() as session:
         assert set((await session.scalars(select(DuelParticipant.player_id).where(DuelParticipant.duel_id == duel_id))).all()) == {1, 2}
+
+async def test_clients_are_segregated_and_persisted(factory):
+    await service.enter_queue(factory, 1, "stable-1", now=NOW)
+    await service.enter_queue(factory, 2, "lazer-2", now=NOW, client="lazer")
+    assert await matchmaker.offer(factory, now=NOW) is None
+    await service.enter_queue(factory, 3, "lazer-3", now=NOW, client="lazer")
+    duel_id = await matchmaker.offer(factory, now=NOW)
+    async with factory() as session:
+        duel = await session.get(Duel, duel_id)
+        assert duel.client == "lazer"
+        players = set((await session.scalars(select(DuelParticipant.player_id).where(DuelParticipant.duel_id == duel_id))).all())
+        assert players == {2, 3}
+    assert (await service.read(factory, duel_id, 2))["client"] == "lazer"
+    assert (await service.queue_state(factory, 1))["client"] == "stable"
+
+async def test_switching_client_replaces_the_waiting_entry(factory):
+    await service.enter_queue(factory, 1, "first-client", now=NOW)
+    result = await service.enter_queue(factory, 1, "second-client", now=NOW + timedelta(seconds=1), client="lazer")
+    assert result["queue"]["client"] == "lazer"
+    async with factory() as session:
+        entries = (await session.scalars(select(DuelQueueEntry).order_by(DuelQueueEntry.id))).all()
+        assert [(entry.client, entry.status) for entry in entries] == [("stable", "left"), ("lazer", "waiting")]
+
+def test_matching_expands_after_a_long_wait():
+    assert matchmaker.price(_seeker(1, 1500), _seeker(2, 1700), 600, False) is not None
+    assert matchmaker.window(950) == (0.10, 0.90, 2.5)
+    assert matchmaker.price(_seeker(1, 1500, 5.0), _seeker(2, 1500, 7.0), 950, False) is not None
+
+
+async def test_stale_disconnected_queue_entries_are_evicted(factory):
+    await _queue(factory, 1, NOW - timedelta(seconds=200))
+    await _queue(factory, 2, NOW)
+    removed = await matchmaker.evict_stale(factory, present=lambda pid: pid == 2, now=NOW)
+    assert removed == 1
+    assert await service.queue_state(factory, 1) is None
+    assert await service.queue_state(factory, 2) is not None
+    async with factory() as session:
+        assert await session.get(DuelLease, 1) is None
+
+
+async def test_returning_to_queue_refreshes_heartbeat_for_next_match(factory):
+    start = NOW - timedelta(seconds=100)
+    await _queue(factory, 1, start)
+    await _queue(factory, 2, NOW)
+    duel_id = await matchmaker.offer(factory, now=NOW)
+    await service.accept(factory, duel_id, 1, "hb-yes-1", now=NOW + timedelta(seconds=25))
+    await service.decline(factory, duel_id, 2, "hb-no-2", now=NOW + timedelta(seconds=25))
+    await _queue(factory, 3, NOW + timedelta(seconds=26))
+    second = await matchmaker.offer(factory, present=lambda _: False, now=NOW + timedelta(seconds=30))
+    assert second is not None and second != duel_id
+
+
+def test_calibrating_players_are_preferred_together_when_other_factors_tie():
+    cal1 = Seeker(1, 1, NOW, 1500.0, None, calibrating=True)
+    cal2 = Seeker(2, 2, NOW, 1500.0, None, calibrating=True)
+    rated = Seeker(3, 3, NOW, 1500.0, None, calibrating=False)
+    assert matchmaker.price(cal1, cal2, 0, False) < matchmaker.price(cal1, rated, 0, False) or (
+        matchmaker.price(Seeker(1, 1, NOW, 1500.0, 5.0, calibrating=True), Seeker(2, 2, NOW, 1540.0, 5.0, calibrating=True), 0, False)
+        < matchmaker.price(Seeker(1, 1, NOW, 1500.0, 5.0, calibrating=True), Seeker(3, 3, NOW, 1540.0, 5.0, calibrating=False), 0, False)
+    )

@@ -58,30 +58,16 @@ async def start_pairing(message: Message, command: CommandObject):
     code = invites.tidy((command.args or "")[len(PAIR_PREFIX):])
     found = await pairing.describe(code)
     linking = _links_telegram(found)
-    if not who or (not linking and not await _may_pair(getattr(message, "bot", None), who.id)):
-        await message.answer(t("dsr.pair.not_open", lang), parse_mode="HTML")
+    if not who or not linking:
+        await message.answer(t("dsr.pair.gone", lang))
         return
     if message.chat.type != "private":
         await message.answer(t("dsr.pair.in_private", lang))
         return
-
-    if found is None:
-        await message.answer(t("dsr.pair.gone", lang))
-        return
-    if linking:
-        await message.answer(
-            t("dsr.link.card", lang, name=escape_html(found.machine.name), code=invites.pretty(code)),
-            parse_mode="HTML",
-            reply_markup=_pair_keyboard(code, lang, "dsr.link.yes"),
-        )
-        return
-
     await message.answer(
-        t("dsr.pair.card", lang,
-          name=escape_html(found.machine.name), about=_about(found.machine, lang),
-          code=invites.pretty(code)),
+        t("dsr.link.card", lang, name=escape_html(found.machine.name), code=invites.pretty(code)),
         parse_mode="HTML",
-        reply_markup=_pair_keyboard(code, lang),
+        reply_markup=_pair_keyboard(code, lang, "dsr.link.yes"),
     )
 
 @router.callback_query(F.data.startswith("pair:"))
@@ -90,29 +76,20 @@ async def answer_pairing(callback: CallbackQuery):
     lang = await _lang_of(who)
     _, verdict, code = callback.data.split(":", 2)
     linking = _links_telegram(await pairing.describe(code))
-    if not who or (not linking and not await _may_pair(getattr(callback, "bot", None), who.id)):
-        await callback.answer(t("dsr.pair.not_open_short", lang), show_alert=True)
+    if not who or not linking:
+        await callback.answer(t("dsr.pair.gone", lang), show_alert=True)
         return
-
-    if linking:
-        asked = await pairing.answered(code)
-        if verdict != "yes" or asked is None:
-            said = t("dsr.pair.declined", lang)
-        else:
-            from db.database import get_db_session
-            from services.render_farm import players
-
-            async with get_db_session() as session:
-                outcome = await players.link_telegram(session, asked.wants_telegram_for, who.id)
-            said = (t("dsr.link.done", lang, name=escape_html(asked.machine.name))
-                    if outcome == players.LINKED else t("dsr.link.taken", lang))
-    elif verdict == "yes":
-        linked = await pairing.approve(code, who.id, who.full_name or "")
-        said = (t("dsr.pair.linked", lang, name=escape_html(linked.machine.name))
-                if linked else t("dsr.pair.gone", lang))
-    else:
-        await pairing.decline(code)
+    asked = await pairing.answered(code)
+    if verdict != "yes" or asked is None:
         said = t("dsr.pair.declined", lang)
+    else:
+        from db.database import get_db_session
+        from services.render_farm import players
+
+        async with get_db_session() as session:
+            outcome = await players.link_telegram(session, asked.wants_telegram_for, who.id)
+        said = (t("dsr.link.done", lang, name=escape_html(asked.machine.name))
+                if outcome == players.LINKED else t("dsr.link.taken", lang))
 
     if callback.message:
         await callback.message.edit_text(said, parse_mode="HTML")

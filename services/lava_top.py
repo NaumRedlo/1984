@@ -191,7 +191,7 @@ class LavaClient:
             ) as response:
                 if not 200 <= response.status < 300:
                     raise LavaError("lava.top request failed", response.status, said(await response.content.read(600)))
-                if response.status == 204:
+                if response.status == 204 or (method == "DELETE" and response.status == 200):
                     return {}
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(8192):

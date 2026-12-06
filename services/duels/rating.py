@@ -16,12 +16,23 @@ logger = get_logger("duels.rating")
 VERSION = "glicko2-v1"
 PERIOD_SECONDS = PARAMETERS["rating_period_seconds"]
 EPOCH = datetime(1970, 1, 1)
+WEEK_EPOCH = datetime(1970, 1, 5)
+WEEK_SECONDS = 7 * 24 * 3600
 
 def period_of(moment: datetime) -> int:
     return int((moment - EPOCH).total_seconds()) // PERIOD_SECONDS
 
 def period_end(period: int) -> datetime:
     return EPOCH + timedelta(seconds=(period + 1) * PERIOD_SECONDS)
+
+def week_of(moment: datetime) -> int:
+    return int((moment - WEEK_EPOCH).total_seconds()) // WEEK_SECONDS
+
+def week_start(week: int) -> datetime:
+    return WEEK_EPOCH + timedelta(seconds=week * WEEK_SECONDS)
+
+def next_week_start(moment: datetime) -> datetime:
+    return week_start(week_of(moment) + 1)
 
 async def record(session, duel: Duel, people: list[DuelParticipant], reason: str, now: datetime, version: str = VERSION) -> int:
     if duel.mode != "rated" or duel.winner_id is None:
@@ -163,3 +174,92 @@ async def standing(factory, player_id: int, now: Optional[datetime] = None, vers
     return {"calibrating": calibrating, "played": row.calibration_count, "needed": PARAMETERS["calibration_series"],
             "rating": None if calibrating else round(shown.rating), "rd": round(shown.rd), "provisional": round(shown.rating),
             "next_update": period_end(period_of(now)).isoformat() + "Z"}
+
+
+async def _apply_reset(session, now: datetime, version: str, audit_version: str, audit_period: int, reason: str) -> int:
+    rows = (await session.scalars(select(DuelGlicko).where(DuelGlicko.version == version).with_for_update())).all()
+    reset_count = 0
+    for held in rows:
+        unchanged = (
+            held.rating == glicko.START_RATING
+            and held.rd == glicko.START_RD
+            and held.sigma == glicko.START_SIGMA
+            and held.calibration_count == 0
+            and held.last_period is None
+        )
+        if not unchanged:
+            existing_audit = await session.scalar(
+                select(DuelRatingChange.id).where(
+                    DuelRatingChange.version == audit_version,
+                    DuelRatingChange.period == audit_period,
+                    DuelRatingChange.player_id == held.player_id,
+                )
+            )
+            if existing_audit is None:
+                session.add(DuelRatingChange(
+                    version=audit_version,
+                    period=audit_period,
+                    player_id=held.player_id,
+                    before={"rating": held.rating, "rd": held.rd, "sigma": held.sigma, "calibration_count": held.calibration_count},
+                    after={"rating": glicko.START_RATING, "rd": glicko.START_RD, "sigma": glicko.START_SIGMA, "calibration_count": 0},
+                    input_hash=reason[:64],
+                ))
+            held.rating = glicko.START_RATING
+            held.rd = glicko.START_RD
+            held.sigma = glicko.START_SIGMA
+            held.calibration_count = 0
+            held.last_period = None
+            held.updated_at = now
+            reset_count += 1
+    pending = (await session.scalars(
+        select(DuelRatingResult).where(DuelRatingResult.version == version, DuelRatingResult.processed_at.is_(None)).with_for_update()
+    )).all()
+    for result in pending:
+        result.processed_at = now
+    return reset_count
+
+
+async def reset_all(factory, now: Optional[datetime] = None, version: str = VERSION, reason: str = "manual_reset") -> int:
+    now = now or utcnow()
+    audit_version = f"{version}:reset"[:32]
+    audit_period = int((now - EPOCH).total_seconds())
+    async with factory() as session:
+        async with session.begin():
+            count = await _apply_reset(session, now, version, audit_version, audit_period, reason)
+    logger.info("duel rating reset (%s): reset %d players", reason, count)
+    return count
+
+
+async def reset_weekly(factory, now: Optional[datetime] = None, version: str = VERSION) -> int:
+    now = now or utcnow()
+    week = week_of(now)
+    marker_version = f"{version}:weekly"[:32]
+    async with factory() as session:
+        async with session.begin():
+            marker = await session.scalar(
+                select(DuelRatingPeriod).where(DuelRatingPeriod.version == marker_version, DuelRatingPeriod.period == week).with_for_update()
+            )
+            if marker is not None and marker.state == "done":
+                return 0
+            had_previous = await session.scalar(
+                select(DuelRatingPeriod.period).where(DuelRatingPeriod.version == marker_version, DuelRatingPeriod.period < week).limit(1)
+            ) is not None
+            cutoff = week_start(week)
+            has_old_rating = await session.scalar(
+                select(DuelGlicko.player_id).where(DuelGlicko.version == version, DuelGlicko.updated_at < cutoff).limit(1)
+            ) is not None
+            if had_previous or has_old_rating:
+                count = await _apply_reset(session, now, version, marker_version, week, f"weekly_reset:{week}")
+                tag = f"weekly_reset:{week}"
+            else:
+                count = 0
+                tag = f"weekly_baseline:{week}"
+            if marker is None:
+                session.add(DuelRatingPeriod(version=marker_version, period=week, state="done", input_hash=tag, completed_at=now))
+            else:
+                marker.state = "done"
+                marker.input_hash = tag
+                marker.completed_at = now
+    if count:
+        logger.info("weekly duel rating reset for week %s: reset %d players", week, count)
+    return count

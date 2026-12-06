@@ -535,9 +535,14 @@ NOT_REGISTERED = "not registered"
 NOT_UNLOCKED = "not unlocked"
 
 async def wear(session, viewer: int, chat_id: Optional[int], code: Optional[str], *, player_id: Optional[int] = None) -> str:
+    from services.render_farm.videos import player_of
+
+    billing_player = await session.get(Player, player_id) if player_id is not None else await player_of(session, viewer)
     mine = await chosen(session, viewer, chat_id) if viewer else None
-    if mine is None and player_id is not None:
-        mine = await session.get(Player, player_id)
+    return await wear_profile_title(session, mine or billing_player, code, billing_player=billing_player)
+
+
+async def wear_profile_title(session, mine, code: Optional[str], *, billing_player: Optional[Player]) -> str:
     if mine is None:
         return NOT_REGISTERED
     pid = mine.player_id
@@ -557,6 +562,10 @@ async def wear(session, viewer: int, chat_id: Optional[int], code: Optional[str]
         )).scalars().all()
         for linked_user in linked_users:
             linked_user.active_title_code = code
+    if billing_player is not None:
+        from services.render_farm import billing, subscriptions
+
+        await subscriptions.hide_title(session, billing_player.id, creator=billing_player.osu_user_id in billing.CREATORS)
     await session.commit()
     forget_gathered()
     from services.render_farm import players as roster_players

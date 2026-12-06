@@ -93,36 +93,19 @@ def shared_catalogue() -> Catalogue:
 
 
 async def worn_mark(player_id, osu_id=None) -> dict | None:
-    if osu_id in CREATORS:
-        return dict(CREATOR_MARK)
-    if not player_id:
+    if osu_id in CREATORS and not player_id:
+        from sqlalchemy.exc import OperationalError
+        try:
+            player_id = await player_of_osu(osu_id)
+        except OperationalError:
+            player_id = None
+    if not player_id and osu_id not in CREATORS:
         return None
-    try:
-        prices = await shared_catalogue().prices()
-    except LavaError:
-        prices = ()
-    made = (await subscriptions.badges([player_id], prices)).get(int(player_id))
-    if not made or made.get("rank") is None:
-        return None
-    return {"rank": int(made["rank"]), "stage": int(made["stage"])}
-
-
-async def marks_of(players: dict) -> dict:
-    wanted = {int(player) for player, osu_id in players.items() if player and osu_id not in CREATORS}
-    try:
-        prices = await shared_catalogue().prices()
-    except LavaError:
-        prices = ()
-    shown = await subscriptions.badges(wanted, prices) if wanted else {}
-    marks = {}
-    for player, osu_id in players.items():
-        if osu_id in CREATORS:
-            marks[player] = dict(CREATOR_MARK)
-            continue
-        made = shown.get(int(player)) if player else None
-        if made and made.get("rank") is not None:
-            marks[player] = {"rank": int(made["rank"]), "stage": int(made["stage"])}
-    return marks
+    shown = await public_badges_of({player_id: osu_id}, await _prices())
+    badge = shown.get(player_id)
+    if badge and badge["rank"] is not None:
+        return {"rank": badge["rank"], "stage": badge["stage"]}
+    return None
 
 
 async def _prices():
@@ -188,7 +171,9 @@ async def held_for(telegram_id, player_id=None, osu_id=None, owns_osu: bool = Fa
 
 async def palette_of(player_id, osu_id=None, what: str = "tint_cards") -> dict | None:
     held = await held_of(player_id, osu_id)
-    if held is None or held["rank"] is None or not held[what] or not held["active"]:
+    if held is None or held["rank"] is None or not held[what]:
+        return None
+    if what != "tint_cards" and not held["active"]:
         return None
     return {"rank": held["rank"], "stage": held["stage"]}
 
@@ -235,13 +220,60 @@ async def card_palette(osu_id=None, name=None) -> dict | None:
         return None
 
 
+def _shown_title(title, stage: int) -> dict | None:
+    if not isinstance(title, dict) or not (title.get("name") or "").strip():
+        return None
+    return {**title, "stage": stage}
+
+
+async def worn_title(player_id, osu_id=None) -> dict | None:
+    pid = int(player_id) if player_id else await player_of_osu(osu_id)
+    if not pid and osu_id not in CREATORS:
+        return None
+    prices = await _prices()
+    if osu_id in CREATORS:
+        badge = await subscriptions.creator_badge(pid, prices, CREATOR_MARK)
+    else:
+        badge = await subscriptions.badge(pid, prices)
+    return _shown_title(badge["title"], badge["stage"]) if badge and badge.get("active") and badge["show_title"] else None
+
+
+async def public_badges_of(players: dict, prices) -> dict:
+    wanted = sorted({int(pid) for pid, osu_id in players.items() if pid and osu_id not in CREATORS})
+    shown = {}
+    for start in range(0, len(wanted), 200):
+        shown.update(await subscriptions.badges(wanted[start:start + 200], prices))
+    for pid, osu_id in players.items():
+        if osu_id in CREATORS:
+            badge = await subscriptions.creator_badge(pid, prices, CREATOR_MARK)
+            shown[pid] = {
+                "rank": badge["tier"]["rank"] if badge["show_badge"] else None,
+                "name_rank": badge["tier"]["rank"] if badge["show_badge"] else None,
+                "stage": badge["stage"],
+                "title": badge["title"] if badge["show_title"] else None,
+                "active": True,
+            }
+    return shown
+
+
+async def badge_for(player) -> tuple[dict | None, bool]:
+    if player is None:
+        return None, False
+    prices = await _prices()
+    if player.osu_user_id in CREATORS:
+        return await subscriptions.creator_badge(player.id, prices, CREATOR_MARK), True
+    return await subscriptions.badge(player.id, prices), False
+
+
 async def worn_mark_of_osu(osu_id) -> dict | None:
     if not osu_id:
         return None
-    if osu_id in CREATORS:
-        return dict(CREATOR_MARK)
-    player_id = await player_of_osu(osu_id)
-    return await worn_mark(player_id) if player_id else None
+    from sqlalchemy.exc import OperationalError
+    try:
+        player_id = await player_of_osu(osu_id)
+    except OperationalError:
+        player_id = None
+    return await worn_mark(player_id, osu_id)
 
 
 def routes(guard, who, catalogue=None, provider=None):
@@ -330,7 +362,6 @@ def routes(guard, who, catalogue=None, provider=None):
         except ValueError:
             return web.json_response({"error": "invalid players"}, status=400)
         prices = await listed()
-        shown = await subscriptions.badges(wanted, prices)
         osu_by_player: dict[int, int | None] = {}
         if wanted:
             from sqlalchemy import select
@@ -339,15 +370,7 @@ def routes(guard, who, catalogue=None, provider=None):
             async with AsyncSessionFactory() as session:
                 rows = (await session.execute(select(Player.id, Player.osu_user_id).where(Player.id.in_(wanted)))).all()
             osu_by_player = {int(pid): int(osu_id) if osu_id else None for pid, osu_id in rows}
-        for pid, osu_id in osu_by_player.items():
-            if osu_id in CREATORS:
-                made = await subscriptions.creator_badge(pid, prices, CREATOR_MARK)
-                if made["show_badge"] or made["show_title"]:
-                    shown[pid] = {
-                        "rank": made["tier"]["rank"] if made["show_badge"] else None,
-                        "stage": made["stage"],
-                        "title": made["title"] if made["show_title"] else None,
-                    }
+        shown = await public_badges_of(osu_by_player, prices)
         tints = await title_palettes_of(osu_by_player) if osu_by_player else {}
         return web.json_response(
             {

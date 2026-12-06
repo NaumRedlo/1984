@@ -119,12 +119,25 @@ async def build_page_data(
             base["cover_url"] = ext.get("cover_url") or base["cover_url"]
 
         try:
-            from services.render_farm.billing import palette_of, worn_mark
-            base["dossier_mark"] = await worn_mark(_get("player_id", None), osu_user_id or None)
-            base["palette"] = await palette_of(_get("player_id", None), osu_user_id or None)
-            if base.get("title"):
+            from services.render_farm.billing import palette_of, tier_name, worn_mark, worn_title
+            pid = _get("player_id", None)
+            oid = osu_user_id or None
+            base["dossier_mark"] = await worn_mark(pid, oid)
+            base["palette"] = await palette_of(pid, oid)
+            sub_title = await worn_title(pid, oid)
+            if sub_title and sub_title.get("name"):
+                base["title"] = tier_name(sub_title["name"], card_lang.lower())
+                if sub_title.get("rank") is not None:
+                    from services.image.tint import title_colour
+                    sub_palette = {"rank": int(sub_title["rank"]), "stage": int(sub_title.get("stage") or 1)}
+                    base["title_palette"] = sub_palette
+                    base["title_color"] = title_colour(sub_palette)
+                else:
+                    base["title_color"] = None
+                    base.pop("title_palette", None)
+            elif base.get("title"):
                 from services.image.tint import title_colour
-                title_palette = await palette_of(_get("player_id", None), osu_user_id or None, "tint_titles")
+                title_palette = await palette_of(pid, oid, "tint_titles")
                 tinted = title_colour(title_palette)
                 if tinted:
                     base["title_color"] = tinted
