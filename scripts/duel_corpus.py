@@ -22,11 +22,12 @@ def _brief(found: dict) -> str:
             f"refused {admitted['refused']['count']} (outside {admitted['refused']['outside']}, not working {admitted['refused']['not_working']}, "
             f"below threshold {admitted['refused']['below_threshold']}), F1 by slot {json.dumps(slots)}")
 
-async def load() -> None:
+async def load(years=None) -> None:
     timeout = aiohttp.ClientTimeout(total=120, sock_read=30)
+    chosen = tuple(years) if years else importer.YEARS
     async with aiohttp.ClientSession(timeout=timeout) as session:
         fetch = mirrors.aiohttp_fetch(session)
-        print(await importer.load_corpus(AsyncSessionFactory, fetch, DUEL_OSU_FOLDER))
+        print(await importer.load_corpus(AsyncSessionFactory, fetch, DUEL_OSU_FOLDER, years=chosen))
         print(await importer.load_missing(AsyncSessionFactory, fetch, DUEL_OSU_FOLDER))
 
 async def reanalyse() -> None:
@@ -66,7 +67,8 @@ async def assign() -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Teach the duel slot model on OWC 2021-2025 pools")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("load", help="read OWC pools from the osu! wiki sources and fetch their .osu files from mirrors")
+    load_cmd = commands.add_parser("load", help="read OWC pools from the osu! wiki sources and fetch their .osu files from mirrors")
+    load_cmd.add_argument("--year", type=int, action="append", help="load specific OWC year(s), e.g. --year 2026")
     commands.add_parser("reanalyse", help="analyse every stored .osu file again for the current feature version, keeping known stars")
     commands.add_parser("compare", help="score the current model and the skill x mod model on the same held-out years")
     commands.add_parser("train", help="train the next Kamerton on every labelled map and score it by holding out one year at a time")
@@ -77,7 +79,7 @@ if __name__ == "__main__":
     commands.add_parser("assign", help="let the published model propose slots for catalogue maps that have none")
     said = parser.parse_args()
     if said.command == "load":
-        asyncio.run(load())
+        asyncio.run(load(said.year))
     elif said.command == "reanalyse":
         asyncio.run(reanalyse())
     elif said.command == "compare":

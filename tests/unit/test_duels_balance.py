@@ -270,3 +270,36 @@ async def test_add_map_accepts_hd_and_legacy_feature_version_maps_within_star_ra
     assert added_old["outcome"] == "known"
     added_hd = await balance.add_map(factory, 1, 7002, "HD2", "", (1,), bring)
     assert added_hd["outcome"] == "known"
+
+
+async def test_corpus_table_includes_map_settings_and_kamerton_guess(factory):
+    from db.models.duel_catalog import DuelTrainingExample
+    from services.duels import balance, corpus
+    from tests.unit.test_duels_analysis import _features
+
+    digest = "c" * 32
+    feats = _features("jumps", 7)
+    feats["effective"] = {"cs": 4.2, "ar": 9.3, "od": 8.8, "radius": 36.0, "rate": 1.0}
+    feats["length_seconds"] = 185.4
+    feats["patterns"] = {**feats.get("patterns", {}), "bpm": 182.0}
+    async with factory() as session:
+        session.add(DuelRole(player_id=1, role=balance.BALANCE_REVIEWER, granted_by=1))
+        session.add(DuelMapRevision(beatmap_id=8001, beatmapset_id=80010, hash=digest, status="ok",
+                                    title="Song", artist="Artist", version="Insane", mapper="Mapper"))
+        session.add(DuelMapAnalysis(revision_hash=digest, mods="NF", engine_version="t", feature_version=FEATURE_VERSION,
+                                    model_version="m", stars=6.15, features=feats))
+        session.add(DuelTrainingExample(corpus_version=corpus.OWN_VERSION, source="own:Cup", year=2026, stage="Cup",
+                                        original_slot="PENDING", beatmap_id=8001, beatmapset_id=80010,
+                                        revision_hash=digest, normalized_label=corpus.EXCLUDED, conflict=False))
+        await session.commit()
+
+    cells = await balance.corpus_table(factory, 1, (1,))
+    assert len(cells) == 1
+    row = cells[0]["maps"][0]
+    assert row["cs"] == pytest.approx(4.2)
+    assert row["ar"] == pytest.approx(9.3)
+    assert row["od"] == pytest.approx(8.8)
+    assert row["bpm"] == pytest.approx(182.0)
+    assert row["seconds"] == 185
+    assert row["stars"] == pytest.approx(6.15)
+    assert row["guess"] == []

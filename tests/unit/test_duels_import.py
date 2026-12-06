@@ -916,3 +916,44 @@ async def test_hunt_prefers_slot_fitting_maps_and_falls_back_to_osu_search(facto
     monkeypatch.setattr(importer, "ingest", fake_ingest)
     result = await importer.hunt(factory, None, FakeOsu(), "", mode="gaps", most=1, pause=0, report=lambda _: None)
     assert result["added"] == 1 and taken == [901]
+
+
+def test_wiki_url_conversion_title_extraction_and_table_parsing():
+    from services.duels import corpus
+
+    assert corpus.wiki_raw_url("https://osu.ppy.sh/wiki/en/Tournaments/OWC/2026") == (
+        "https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/Tournaments/OWC/2026/en.md"
+    )
+    assert corpus.wiki_raw_url("https://osu.ppy.sh/wiki/ru/Tournaments/Corsace_Open/2025#mappools") == (
+        "https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/Tournaments/Corsace_Open/2025/en.md"
+    )
+    assert corpus.wiki_raw_url("https://osu.ppy.sh/wiki/Tournaments/OWC/2026") == (
+        "https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/Tournaments/OWC/2026/en.md"
+    )
+    assert corpus.wiki_raw_url("https://github.com/ppy/osu-wiki/blob/master/wiki/Tournaments/OWC/2026/en.md") == (
+        "https://raw.githubusercontent.com/ppy/osu-wiki/master/wiki/Tournaments/OWC/2026/en.md"
+    )
+    assert corpus.wiki_raw_url("https://example.com/wiki/OWC") is None
+    assert corpus.wiki_raw_url("https://osu.ppy.sh/wiki/en/../../secret") is None
+
+    assert corpus.wiki_title("https://osu.ppy.sh/wiki/en/Tournaments/OWC/2026") == ("OWC", 2026)
+    assert corpus.wiki_title("https://osu.ppy.sh/wiki/en/Tournaments/Corsace_Open/2025") == ("Corsace Open", 2025)
+
+    table_md = """# Custom Cup 2026
+
+## Mappool
+
+### Finals
+
+| Slot | Beatmap |
+| --- | --- |
+| NM1 | [Song A](https://osu.ppy.sh/beatmapsets/100#osu/101) |
+| DT2 | [Song B](https://osu.ppy.sh/b/202) |
+| TB | [Song C](https://osu.ppy.sh/beatmaps/303) |
+"""
+    found = corpus.read_wiki(table_md, 2026, "wiki")
+    assert [(e.stage, e.original_slot, e.beatmap_id, e.beatmapset_id) for e in found] == [
+        ("finals", "NM1", 101, 100),
+        ("finals", "DT2", 202, None),
+        ("finals", "TB", 303, None),
+    ]

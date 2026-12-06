@@ -414,9 +414,38 @@ async def published(factory) -> Optional[DuelModelVersion]:
     async with factory() as session:
         return await session.scalar(select(DuelModelVersion).where(DuelModelVersion.state == "published"))
 
+_GUESS_CACHE: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+def _corpus_guess(model, plain, rock, fast) -> list[dict[str, Any]]:
+    if model is None or plain is None or not plain.features:
+        return []
+    key = (model.version, plain.revision_hash)
+    cached = _GUESS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    features = plain.features
+    effective = features.get("effective") or {}
+    rock_cs = (((rock.features or {}).get("effective") or {}).get("cs") if rock is not None else None) or effective.get("cs", 0.0)
+    views = {}
+    if fast is not None and fast.features:
+        views["NFDT"] = fast.features
+    if rock is not None and rock.features:
+        views["NFHR"] = rock.features
+    try:
+        prediction = model.predict(features, float(effective.get("ar", 0.0)), float(rock_cs), views)
+    except Exception:
+        return []
+    ranked = sorted(((slot, float(value)) for slot, value in prediction.probabilities.items() if slot != "OTHER"), key=lambda pair: -pair[1])[:2]
+    found = [{"slot": slot, "probability": round(value, 4)} for slot, value in ranked]
+    if len(_GUESS_CACHE) >= 4096:
+        _GUESS_CACHE.clear()
+    _GUESS_CACHE[key] = found
+    return found
+
 async def corpus_table(factory, actor: int, owners: tuple[int, ...] = ()) -> list[dict[str, Any]]:
-    from db.models.duel_catalog import DuelMapRevision, DuelTrainingExample
+    from db.models.duel_catalog import DuelMapAnalysis, DuelMapRevision, DuelTrainingExample
     from services.duels import corpus, importer
+    from services.duels.features import FEATURE_VERSION
 
     async with factory() as session:
         await _allowed(session, actor, BALANCE_REVIEWER, owners)
@@ -424,18 +453,45 @@ async def corpus_table(factory, actor: int, owners: tuple[int, ...] = ()) -> lis
         rows = (await session.scalars(select(DuelTrainingExample).where(DuelTrainingExample.corpus_version.in_(corpus.LEARNED))
                                       .order_by(DuelTrainingExample.corpus_version, DuelTrainingExample.year.desc(),
                                                 DuelTrainingExample.stage, DuelTrainingExample.original_slot))).all()
-        hashes = [row.revision_hash for row in rows if row.revision_hash]
-        revisions = {revision.hash: revision for revision in (await session.scalars(select(DuelMapRevision).where(DuelMapRevision.hash.in_(hashes or [""])))).all()}
+        hashes = sorted({row.revision_hash for row in rows if row.revision_hash})
+        revisions: dict[str, DuelMapRevision] = {}
+        analyses: dict[tuple[str, str], DuelMapAnalysis] = {}
+        for at in range(0, len(hashes), 500):
+            chunk = hashes[at:at + 500]
+            for revision in (await session.scalars(select(DuelMapRevision).where(DuelMapRevision.hash.in_(chunk)))).all():
+                revisions[revision.hash] = revision
+            for analysis in (await session.scalars(
+                select(DuelMapAnalysis).where(DuelMapAnalysis.revision_hash.in_(chunk),
+                                              DuelMapAnalysis.mods.in_((importer.SEEN_AS, *importer.VIEWED)),
+                                              DuelMapAnalysis.feature_version == FEATURE_VERSION)
+                .order_by(DuelMapAnalysis.created_at, DuelMapAnalysis.id)
+            )).all():
+                analyses[(analysis.revision_hash, analysis.mods)] = analysis
+    model = await working_model(factory)
     cells: dict[tuple, dict[str, Any]] = {}
     for row in rows:
         key = (row.corpus_version, row.year, row.stage, row.original_slot)
         cell = cells.setdefault(key, {"corpus": row.corpus_version, "year": row.year, "stage": row.stage, "slot": row.original_slot,
                                       "label": corpus.read_back(labels.get(key + (None,)), row.original_slot), "maps": []})
         label, verified = importer.resolved(row, labels)
+        plain = analyses.get((row.revision_hash, importer.SEEN_AS)) if row.revision_hash else None
+        rock = analyses.get((row.revision_hash, "NFHR")) if row.revision_hash else None
+        fast = analyses.get((row.revision_hash, "NFDT")) if row.revision_hash else None
+        features = (plain.features if plain is not None else None) or {}
+        effective = features.get("effective") or {}
+        bpm = (features.get("patterns") or {}).get("bpm")
+        length = features.get("length_seconds")
         cell["maps"].append({"beatmap_id": int(row.beatmap_id), "beatmapset_id": int(row.beatmapset_id) if row.beatmapset_id else None,
                              "label": label or corpus.EXCLUDED, "verified": verified, "file": row.revision_hash is not None,
                              "title": getattr(revisions.get(row.revision_hash), "title", None), "artist": getattr(revisions.get(row.revision_hash), "artist", None),
                              "version": getattr(revisions.get(row.revision_hash), "version", None), "mapper": getattr(revisions.get(row.revision_hash), "mapper", None),
+                             "cs": float(effective["cs"]) if effective.get("cs") is not None else None,
+                             "ar": float(effective["ar"]) if effective.get("ar") is not None else None,
+                             "od": float(effective["od"]) if effective.get("od") is not None else None,
+                             "bpm": float(bpm) if bpm else None,
+                             "seconds": int(round(length)) if length else None,
+                             "stars": float(plain.stars) if plain is not None and plain.stars is not None else None,
+                             "guess": _corpus_guess(model, plain, rock, fast),
                              "conflict": bool(row.conflict), "excluded": bool(row.excluded)})
     return list(cells.values())
 

@@ -430,6 +430,37 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
             raise web.HTTPBadRequest(text="name, year and pool are required")
         return await balance.add_tournament(factory_of(), player, said["name"], said["year"], said["pool"][:20000], said["reason"], owners)
 
+    async def corpus_wiki(request, player, said, owners):
+        import aiohttp
+        from services.duels import balance, corpus, mirrors
+
+        url = said.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise web.HTTPBadRequest(text="url is required")
+        async with factory_of()() as session:
+            await balance._allowed(session, player, balance.BALANCE_REVIEWER, owners)
+        raw_url = corpus.wiki_raw_url(url)
+        if raw_url is None:
+            raise web.HTTPBadRequest(text="expected an osu-wiki tournament link")
+        timeout = aiohttp.ClientTimeout(total=20, sock_read=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            body = await mirrors.aiohttp_fetch(session)(raw_url)
+        if not body:
+            return web.json_response({"error": "NOT_FOUND"}, status=404)
+        name, year = corpus.wiki_title(url)
+        examples = corpus.read_wiki(body.decode("utf-8", errors="replace"), year or 0, raw_url)
+        if not examples:
+            return web.json_response({"error": "EMPTY_POOL"}, status=422)
+        seen: set[int] = set()
+        maps: list[dict[str, Any]] = []
+        for example in examples:
+            if example.beatmap_id in seen:
+                continue
+            seen.add(example.beatmap_id)
+            slot = example.original_slot if (example.original_slot in SLOTS or reserved(example.original_slot)) else ""
+            maps.append({"slot": slot, "beatmap_id": example.beatmap_id})
+        return {"name": name, "year": year, "maps": maps}
+
     async def catalog_discover(request, player, said, owners):
         import aiohttp
         from config.settings import DUEL_OSU_FOLDER
@@ -628,6 +659,7 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         web.get("/render/admin/duels/corpus", handler(admin(corpus_table))),
         web.post("/render/admin/duels/corpus/label", handler(admin(corpus_label))),
         web.post("/render/admin/duels/corpus/tournaments", handler(admin(corpus_tournament))),
+        web.post("/render/admin/duels/corpus/wiki", handler(admin(corpus_wiki))),
         web.get("/render/admin/duels/corpus/batches", handler(admin(corpus_batches))),
         web.post("/render/admin/duels/corpus/batches/rename", handler(admin(corpus_batch_rename))),
         web.post("/render/admin/duels/corpus/batches/delete", handler(admin(corpus_batch_delete))),
