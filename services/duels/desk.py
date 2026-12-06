@@ -435,7 +435,7 @@ async def coverage_cell(factory, actor: int, slot: str, band: int, owners: tuple
             own = stars[(revision.hash, catalogue_mods(slot))]
             found.append({"beatmap_id": int(assignment.beatmap_id), "beatmapset_id": int(revision.beatmapset_id) if revision.beatmapset_id else None,
                           "tier": assignment.tier, "typical": _typical(model, slot, revision.hash, seen),
-                          "stars": float(own), "level": level, "mapper": revision.mapper, "title": revision.title,
+                          "stars": float(own), "level": level, "mapper": revision.mapper, "artist": revision.artist, "title": revision.title,
                           "version": revision.version, "reviewer": names.get(assignment.reviewer_id),
                           "main_slot": assignment.slot if assignment.slot != slot else None})
         return sorted(found, key=lambda item: (item["main_slot"] is not None, TIER_ORDER.get(item["tier"], 1), -(item["typical"] or 0.0), item["stars"]))
