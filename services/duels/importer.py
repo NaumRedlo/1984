@@ -426,13 +426,40 @@ def _read(path: str) -> bytes:
     with open(path, "rb") as handle:
         return handle.read()
 
-async def _example_file(factory, fetch, example: corpus.Example, folder: str, now: datetime) -> Optional[str]:
+async def _example_stars(osu, beatmap_id: int) -> Optional[float]:
+    if osu is None:
+        return None
+    try:
+        found = await osu.get_beatmap_attributes(beatmap_id, 0)
+        value = (found or {}).get("star_rating")
+        if value is not None:
+            return float(value)
+    except Exception:
+        pass
+    return None
+
+async def _example_file(factory, fetch, example: corpus.Example, folder: str, now: datetime, osu=None) -> Optional[str]:
     async with factory() as session:
         held = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.beatmap_id == example.beatmap_id)
                                     .order_by(DuelMapRevision.downloaded_at.desc()))
         if held is not None and await _analysed(session, held.hash) >= set(ANALYSED):
+            changed = False
             if held.title is None:
                 await _name_revision(session, held, folder)
+            if held.beatmapset_id is None and example.beatmapset_id:
+                held.beatmapset_id = example.beatmapset_id
+                changed = True
+            if osu is not None:
+                plain = await session.scalar(select(DuelMapAnalysis).where(
+                    DuelMapAnalysis.revision_hash == held.hash, DuelMapAnalysis.mods == SEEN_AS,
+                    DuelMapAnalysis.feature_version == FEATURE_VERSION))
+                if plain is not None and plain.stars is None:
+                    stars = await _example_stars(osu, example.beatmap_id)
+                    if stars is not None:
+                        plain.stars = stars
+                        changed = True
+            if changed:
+                await session.commit()
             return held.hash
     fetched = await mirrors.fetch_osu(fetch, example.beatmapset_id or 0, example.beatmap_id, None)
     if fetched is None:
@@ -445,20 +472,31 @@ async def _example_file(factory, fetch, example: corpus.Example, folder: str, no
         return None
     if beatmap.mode != 0 or len(beatmap.objects) < 2:
         return None
+    set_id = example.beatmapset_id or beatmap.beatmapset_id
+    stars_nf = await _example_stars(osu, example.beatmap_id)
+    if (set_id is None or stars_nf is None) and osu is not None:
+        entry = await mirrors.describe(fetch, example.beatmap_id)
+        if entry is not None:
+            set_id = set_id or entry.get("beatmapset_id")
+            if stars_nf is None and entry.get("stars"):
+                stars_nf = float(entry["stars"])
     analyses = {mods: await asyncio.to_thread(analyse, beatmap, mods) for mods in ANALYSED}
     async with factory() as session:
         revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.beatmap_id == example.beatmap_id,
                                                                      DuelMapRevision.hash == digest))
         if revision is None:
-            session.add(DuelMapRevision(beatmap_id=example.beatmap_id, beatmapset_id=example.beatmapset_id, hash=digest,
+            session.add(DuelMapRevision(beatmap_id=example.beatmap_id, beatmapset_id=set_id, hash=digest,
                                         format_version=beatmap.format_version, status="ok", source=source,
                                         object_count=len(beatmap.objects), downloaded_at=now, mapper=beatmap.creator[:64] or None,
                                         title=beatmap.title[:200] or None, artist=beatmap.artist[:200] or None, version=beatmap.version[:200] or None))
+        elif revision.beatmapset_id is None and set_id:
+            revision.beatmapset_id = set_id
         held = await _analysed(session, digest)
         for mods, features in analyses.items():
             if mods not in held:
                 session.add(DuelMapAnalysis(revision_hash=digest, mods=mods, engine_version=ENGINE_VERSION,
-                                            feature_version=FEATURE_VERSION, model_version="none", stars=None,
+                                            feature_version=FEATURE_VERSION, model_version="none",
+                                            stars=stars_nf if mods == SEEN_AS else None,
                                             features=features, created_at=now))
         await session.commit()
     return digest
@@ -514,7 +552,7 @@ def missing_query(versions: Optional[tuple[str, ...]] = None):
     return query.where(DuelTrainingExample.corpus_version.in_(versions)) if versions is not None else query
 
 async def load_missing(factory, fetch, folder: str, pause: float = 1.0, report=print, now: Optional[datetime] = None,
-                       versions: Optional[tuple[str, ...]] = None, progress=None) -> dict[str, int]:
+                       versions: Optional[tuple[str, ...]] = None, progress=None, osu=None) -> dict[str, int]:
     now = now or utcnow()
     async with factory() as session:
         waiting = (await session.scalars(missing_query(versions))).all()
@@ -522,11 +560,15 @@ async def load_missing(factory, fetch, folder: str, pause: float = 1.0, report=p
     for done, row in enumerate(waiting, 1):
         example = corpus.Example(row.year, row.stage, row.original_slot, int(row.beatmap_id),
                                  int(row.beatmapset_id) if row.beatmapset_id else None, row.source)
-        digest = await _example_file(factory, fetch, example, folder, now)
+        digest = await _example_file(factory, fetch, example, folder, now, osu=osu)
         if digest:
             async with factory() as session:
                 held = await session.get(DuelTrainingExample, row.id)
+                revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.hash == digest))
                 held.revision_hash = digest
+                if held.beatmapset_id is None and revision is not None and revision.beatmapset_id:
+                    held.beatmapset_id = revision.beatmapset_id
+                held.fetched_at = utcnow()
                 await session.commit()
         outcome = "filed" if digest else "no_file"
         counted[outcome] = counted.get(outcome, 0) + 1
@@ -535,6 +577,78 @@ async def load_missing(factory, fetch, folder: str, pause: float = 1.0, report=p
             progress(done)
         if pause:
             await asyncio.sleep(pause)
+    return counted
+
+async def warm_batches(factory, fetch, folder: str, osu=None, pause: float = 0.25, report=print) -> dict[str, int]:
+    counted = await load_missing(factory, fetch, folder, pause=pause, report=report, versions=(corpus.OWN_VERSION,), osu=osu)
+    async with factory() as session:
+        rows = (await session.scalars(select(DuelTrainingExample).where(
+            DuelTrainingExample.corpus_version == corpus.OWN_VERSION,
+            DuelTrainingExample.revision_hash.is_not(None),
+            DuelTrainingExample.excluded.isnot(True),
+        ))).all()
+        hashes = sorted({row.revision_hash for row in rows if row.revision_hash})
+        revisions: dict[str, DuelMapRevision] = {}
+        plain_analyses: dict[str, DuelMapAnalysis] = {}
+        for at in range(0, len(hashes), 500):
+            chunk = hashes[at:at + 500]
+            for rev in (await session.scalars(select(DuelMapRevision).where(DuelMapRevision.hash.in_(chunk)))).all():
+                revisions[rev.hash] = rev
+            for an in (await session.scalars(select(DuelMapAnalysis).where(
+                DuelMapAnalysis.revision_hash.in_(chunk),
+                DuelMapAnalysis.mods == SEEN_AS,
+                DuelMapAnalysis.feature_version == FEATURE_VERSION,
+            ))).all():
+                plain_analyses[an.revision_hash] = an
+    enriched = 0
+    seen_hashes: set[str] = set()
+    for row in rows:
+        digest = row.revision_hash
+        if not digest or digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        rev = revisions.get(digest)
+        plain = plain_analyses.get(digest)
+        need_set = (row.beatmapset_id is None) or (rev is not None and rev.beatmapset_id is None)
+        need_stars = plain is not None and plain.stars is None
+        if not need_set and not need_stars:
+            continue
+        set_id = row.beatmapset_id or (rev.beatmapset_id if rev is not None else None)
+        stars = await _example_stars(osu, int(row.beatmap_id)) if need_stars else None
+        if (set_id is None or (need_stars and stars is None)) and fetch is not None:
+            entry = await mirrors.describe(fetch, int(row.beatmap_id))
+            if entry is not None:
+                set_id = set_id or entry.get("beatmapset_id")
+                if need_stars and stars is None and entry.get("stars"):
+                    stars = float(entry["stars"])
+        if set_id is None and stars is None:
+            continue
+        async with factory() as session:
+            changed = False
+            if set_id is not None:
+                db_rev = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.hash == digest))
+                if db_rev is not None and db_rev.beatmapset_id is None:
+                    db_rev.beatmapset_id = set_id
+                    changed = True
+                for ex in (await session.scalars(select(DuelTrainingExample).where(
+                    DuelTrainingExample.revision_hash == digest, DuelTrainingExample.beatmapset_id.is_(None)))).all():
+                    ex.beatmapset_id = set_id
+                    ex.fetched_at = utcnow()
+                    changed = True
+            if stars is not None:
+                db_plain = await session.scalar(select(DuelMapAnalysis).where(
+                    DuelMapAnalysis.revision_hash == digest, DuelMapAnalysis.mods == SEEN_AS,
+                    DuelMapAnalysis.feature_version == FEATURE_VERSION))
+                if db_plain is not None and db_plain.stars is None:
+                    db_plain.stars = stars
+                    changed = True
+            if changed:
+                await session.commit()
+                enriched += 1
+        if pause:
+            await asyncio.sleep(pause)
+    if enriched:
+        counted["enriched"] = enriched
     return counted
 
 async def corpus_labels(session) -> dict[tuple, str]:

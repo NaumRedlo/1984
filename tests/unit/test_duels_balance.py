@@ -303,3 +303,62 @@ async def test_corpus_table_includes_map_settings_and_kamerton_guess(factory):
     assert row["seconds"] == 185
     assert row["stars"] == pytest.approx(6.15)
     assert row["guess"] == []
+
+
+async def test_corpus_cache_scope_own_reuses_known_maps_and_warms_missing(factory, tmp_path):
+    from db.models.duel_catalog import DuelTrainingExample
+    from services.duels import balance, corpus, importer
+    from tests.unit.test_duels_import import _map
+
+    digest = "d" * 32
+    async with factory() as session:
+        session.add(DuelRole(player_id=1, role=balance.BALANCE_REVIEWER, granted_by=1))
+        # Reference OWC map should be excluded from scope="own"
+        session.add(DuelTrainingExample(corpus_version=corpus.CORPUS_VERSION, source="owc", year=2025, stage="finals",
+                                        original_slot="NM1", beatmap_id=9001, beatmapset_id=90010,
+                                        normalized_label="NM1", conflict=False))
+        # Already known map in DB with all analysed mods
+        session.add(DuelMapRevision(beatmap_id=9002, beatmapset_id=90020, hash=digest, status="ok",
+                                    title="Cached Song", artist="Cached Artist", version="Extra", mapper="Mapper"))
+        for mods in importer.ANALYSED:
+            session.add(DuelMapAnalysis(revision_hash=digest, mods=mods, engine_version="t", feature_version=FEATURE_VERSION,
+                                        model_version="m", stars=6.4 if mods == "NF" else None,
+                                        features={"effective": {"cs": 4.0, "ar": 9.5, "od": 9.0, "radius": 36.0, "rate": 1.0}, "length_seconds": 150.0}))
+        await session.commit()
+
+    # Adding tournament reuses revision_hash + beatmapset_id for 9002 immediately
+    await balance.add_tournament(factory, 1, "Spring Cup", 2026, "NM1 9002\nNM2 9003", "test", (1,))
+    own_cells = await balance.corpus_table(factory, 1, (1,), scope="own")
+    all_cells = await balance.corpus_table(factory, 1, (1,), scope="all")
+    assert len(own_cells) == 2 and len(all_cells) == 3
+    by_id = {m["beatmap_id"]: m for cell in own_cells for m in cell["maps"]}
+    assert by_id[9002]["file"] is True and by_id[9002]["beatmapset_id"] == 90020 and by_id[9002]["stars"] == pytest.approx(6.4)
+    assert by_id[9003]["file"] is False
+
+    # Warm batches fetches only 9003, extracts BeatmapSetID from .osu and stars from osu API
+    raw_9003 = _map(9003, 40).replace(b"BeatmapID:9003", b"BeatmapID:9003\nBeatmapSetID:90030")
+    asked = []
+
+    async def fetch(address):
+        asked.append(address)
+        return raw_9003 if address.endswith("/osu/9003") else None
+
+    class FakeOsu:
+        async def get_beatmap_attributes(self, bid, mods):
+            return {"star_rating": 6.85} if bid == 9003 else None
+
+    warmed = await importer.warm_batches(factory, fetch, str(tmp_path), osu=FakeOsu(), pause=0, report=lambda _: None)
+    assert warmed == {"filed": 1}
+    assert any(addr.endswith("/osu/9003") for addr in asked) and not any("9002" in addr for addr in asked)
+
+    # Cache automatically invalidates after warm_batches and returns full metadata for 9003
+    fresh = await balance.corpus_table(factory, 1, (1,), scope="own")
+    by_id = {m["beatmap_id"]: m for cell in fresh for m in cell["maps"]}
+    assert by_id[9003]["file"] is True
+    assert by_id[9003]["beatmapset_id"] == 90030
+    assert by_id[9003]["stars"] == pytest.approx(6.85)
+
+    # Second warm_batches does zero network requests
+    asked.clear()
+    assert await importer.warm_batches(factory, fetch, str(tmp_path), osu=FakeOsu(), pause=0, report=lambda _: None) == {}
+    assert asked == []

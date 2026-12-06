@@ -407,10 +407,45 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
 
         return {"models": await desk.models(factory_of(), player, owners)}
 
+    batch_warm_at = [0.0]
+
+    def warm_batches_bg(force: bool = False):
+        import time
+        import aiohttp
+        from config.settings import DUEL_OSU_FOLDER
+        from services.duels import importer, mirrors
+
+        running = discovering.get("batch_warm")
+        if running is not None and not running.done():
+            return
+        now_mono = time.monotonic()
+        if not force and batch_warm_at[0] and now_mono - batch_warm_at[0] < 600.0:
+            return
+        batch_warm_at[0] = now_mono
+
+        async def run():
+            timeout = aiohttp.ClientTimeout(total=180, sock_read=30)
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    outcomes = await importer.warm_batches(
+                        factory_of(), mirrors.aiohttp_fetch(session), DUEL_OSU_FOLDER,
+                        osu=osu_of(), pause=0.25, report=lambda text: logger.info("Batch cache: %s", text),
+                    )
+                    if outcomes:
+                        logger.info("Batch cache warmed: %s", outcomes)
+            except Exception:
+                logger.exception("Background batch cache warm failed")
+
+        discovering["batch_warm"] = watched(run(), "warming batch map cache")
+
     async def corpus_table(request, player, said, owners):
         from services.duels import balance
 
-        return {"cells": await balance.corpus_table(factory_of(), player, owners)}
+        scope = "own" if request.query.get("scope") == "own" else "all"
+        cells = await balance.corpus_table(factory_of(), player, owners, scope=scope)
+        if scope == "own" and any(not item.get("file") or item.get("stars") is None for cell in cells for item in cell.get("maps", ())):
+            warm_batches_bg(force=False)
+        return {"cells": cells}
 
     async def corpus_label(request, player, said, owners):
         from services.duels import balance
@@ -428,7 +463,10 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
 
         if not isinstance(said.get("name"), str) or not isinstance(said.get("year"), int) or not isinstance(said.get("pool"), str):
             raise web.HTTPBadRequest(text="name, year and pool are required")
-        return await balance.add_tournament(factory_of(), player, said["name"], said["year"], said["pool"][:20000], said["reason"], owners)
+        result = await balance.add_tournament(factory_of(), player, said["name"], said["year"], said["pool"][:20000], said["reason"], owners)
+        if result.get("added", 0) > 0:
+            warm_batches_bg(force=True)
+        return result
 
     async def corpus_wiki(request, player, said, owners):
         import aiohttp

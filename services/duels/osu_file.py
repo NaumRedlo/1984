@@ -50,6 +50,7 @@ class Beatmap:
     artist: str = ""
     version: str = ""
     tags: str = ""
+    beatmapset_id: Optional[int] = None
 
 def _number(value: str, name: str) -> float:
     try:
@@ -236,7 +237,9 @@ def parse(raw: bytes) -> Beatmap:
     if not objects:
         raise OsuFileError("no_objects")
     beatmap_id = metadata.get("BeatmapID")
+    beatmapset_id = metadata.get("BeatmapSetID")
     return Beatmap(version, mode, values["CircleSize"], values["ApproachRate"], values["OverallDifficulty"], values["HPDrainRate"],
                    multiplier, tick_rate, timing, objects, hashlib.md5(raw).hexdigest(), metadata.get("Creator", ""),
                    int(beatmap_id) if beatmap_id and beatmap_id.isdigit() else None,
-                   metadata.get("Title", ""), metadata.get("Artist", ""), metadata.get("Version", ""), metadata.get("Tags", ""))
+                   metadata.get("Title", ""), metadata.get("Artist", ""), metadata.get("Version", ""), metadata.get("Tags", ""),
+                   int(beatmapset_id) if beatmapset_id and beatmapset_id.isdigit() and int(beatmapset_id) > 0 else None)

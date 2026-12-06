@@ -415,6 +415,27 @@ async def published(factory) -> Optional[DuelModelVersion]:
         return await session.scalar(select(DuelModelVersion).where(DuelModelVersion.state == "published"))
 
 _GUESS_CACHE: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_CORPUS_TABLE_CACHE: dict[tuple[int, str], tuple[tuple, list[dict[str, Any]]]] = {}
+_BATCHES_CACHE: dict[int, tuple[tuple, list[dict[str, Any]]]] = {}
+
+async def _corpus_stamp(session) -> tuple:
+    from sqlalchemy import case, func
+    from db.models.duel_catalog import DuelCorpusLabel, DuelMapAnalysis, DuelMapRevision, DuelTrainingExample
+
+    row = (await session.execute(select(
+        select(func.count()).select_from(DuelTrainingExample).scalar_subquery(),
+        select(func.max(DuelTrainingExample.fetched_at)).scalar_subquery(),
+        select(func.sum(case((DuelTrainingExample.excluded.is_(True), 1), else_=0))).select_from(DuelTrainingExample).scalar_subquery(),
+        select(func.count()).select_from(DuelCorpusLabel).scalar_subquery(),
+        select(func.max(DuelCorpusLabel.updated_at)).scalar_subquery(),
+        select(func.count()).select_from(DuelMapRevision).scalar_subquery(),
+        select(func.max(DuelMapRevision.downloaded_at)).scalar_subquery(),
+        select(func.count()).select_from(DuelMapAnalysis).scalar_subquery(),
+        select(func.max(DuelMapAnalysis.created_at)).scalar_subquery(),
+        select(func.max(DuelAudit.id)).scalar_subquery(),
+        select(DuelModelVersion.version).where(DuelModelVersion.state == "published").limit(1).scalar_subquery(),
+    ))).one()
+    return tuple(row)
 
 def _corpus_guess(model, plain, rock, fast) -> list[dict[str, Any]]:
     if model is None or plain is None or not plain.features:
@@ -442,15 +463,24 @@ def _corpus_guess(model, plain, rock, fast) -> list[dict[str, Any]]:
     _GUESS_CACHE[key] = found
     return found
 
-async def corpus_table(factory, actor: int, owners: tuple[int, ...] = ()) -> list[dict[str, Any]]:
+async def corpus_table(factory, actor: int, owners: tuple[int, ...] = (), scope: str = "all") -> list[dict[str, Any]]:
+    import copy
     from db.models.duel_catalog import DuelMapAnalysis, DuelMapRevision, DuelTrainingExample
     from services.duels import corpus, importer
     from services.duels.features import FEATURE_VERSION
 
+    chosen_scope = "own" if scope == "own" else "all"
+    versions = (corpus.OWN_VERSION,) if chosen_scope == "own" else corpus.LEARNED
+    cache_key = (id(factory), chosen_scope)
+
     async with factory() as session:
         await _allowed(session, actor, BALANCE_REVIEWER, owners)
+        stamp = await _corpus_stamp(session)
+        hit = _CORPUS_TABLE_CACHE.get(cache_key)
+        if hit is not None and hit[0] == stamp:
+            return copy.deepcopy(hit[1])
         labels = await importer.corpus_labels(session)
-        rows = (await session.scalars(select(DuelTrainingExample).where(DuelTrainingExample.corpus_version.in_(corpus.LEARNED))
+        rows = (await session.scalars(select(DuelTrainingExample).where(DuelTrainingExample.corpus_version.in_(versions))
                                       .order_by(DuelTrainingExample.corpus_version, DuelTrainingExample.year.desc(),
                                                 DuelTrainingExample.stage, DuelTrainingExample.original_slot))).all()
         hashes = sorted({row.revision_hash for row in rows if row.revision_hash})
@@ -477,14 +507,16 @@ async def corpus_table(factory, actor: int, owners: tuple[int, ...] = ()) -> lis
         plain = analyses.get((row.revision_hash, importer.SEEN_AS)) if row.revision_hash else None
         rock = analyses.get((row.revision_hash, "NFHR")) if row.revision_hash else None
         fast = analyses.get((row.revision_hash, "NFDT")) if row.revision_hash else None
+        rev = revisions.get(row.revision_hash) if row.revision_hash else None
         features = (plain.features if plain is not None else None) or {}
         effective = features.get("effective") or {}
         bpm = (features.get("patterns") or {}).get("bpm")
         length = features.get("length_seconds")
-        cell["maps"].append({"beatmap_id": int(row.beatmap_id), "beatmapset_id": int(row.beatmapset_id) if row.beatmapset_id else None,
+        set_id = row.beatmapset_id or (rev.beatmapset_id if rev is not None else None)
+        cell["maps"].append({"beatmap_id": int(row.beatmap_id), "beatmapset_id": int(set_id) if set_id else None,
                              "label": label or corpus.EXCLUDED, "verified": verified, "file": row.revision_hash is not None,
-                             "title": getattr(revisions.get(row.revision_hash), "title", None), "artist": getattr(revisions.get(row.revision_hash), "artist", None),
-                             "version": getattr(revisions.get(row.revision_hash), "version", None), "mapper": getattr(revisions.get(row.revision_hash), "mapper", None),
+                             "title": getattr(rev, "title", None), "artist": getattr(rev, "artist", None),
+                             "version": getattr(rev, "version", None), "mapper": getattr(rev, "mapper", None),
                              "cs": float(effective["cs"]) if effective.get("cs") is not None else None,
                              "ar": float(effective["ar"]) if effective.get("ar") is not None else None,
                              "od": float(effective["od"]) if effective.get("od") is not None else None,
@@ -493,7 +525,11 @@ async def corpus_table(factory, actor: int, owners: tuple[int, ...] = ()) -> lis
                              "stars": float(plain.stars) if plain is not None and plain.stars is not None else None,
                              "guess": _corpus_guess(model, plain, rock, fast),
                              "conflict": bool(row.conflict), "excluded": bool(row.excluded)})
-    return list(cells.values())
+    built = list(cells.values())
+    if len(_CORPUS_TABLE_CACHE) >= 16:
+        _CORPUS_TABLE_CACHE.clear()
+    _CORPUS_TABLE_CACHE[cache_key] = (stamp, built)
+    return copy.deepcopy(built)
 
 async def label_corpus(factory, actor: int, corpus_version: str, year: int, stage: str, original_slot: str, beatmap_id: Optional[int],
                        label: str, reason: str, owners: tuple[int, ...] = (), now: Optional[datetime] = None) -> dict[str, Any]:
@@ -522,8 +558,9 @@ async def label_corpus(factory, actor: int, corpus_version: str, year: int, stag
 
 async def add_tournament(factory, actor: int, name: str, year: int, text: str, reason: str, owners: tuple[int, ...] = (),
                          now: Optional[datetime] = None) -> dict[str, Any]:
-    from db.models.duel_catalog import DuelCorpusLabel, DuelTrainingExample
-    from services.duels import corpus
+    from db.models.duel_catalog import DuelCorpusLabel, DuelMapAnalysis, DuelMapRevision, DuelTrainingExample
+    from services.duels import corpus, importer
+    from services.duels.features import FEATURE_VERSION
 
     now = now or utcnow()
     name = name.strip()[:120]
@@ -532,11 +569,33 @@ async def add_tournament(factory, actor: int, name: str, year: int, text: str, r
     found = corpus.read_batch(text, year, f"own:{name}")
     if not found or year < 0 or year > 9999:
         raise DuelError("INVALID_STATE")
+    distinct_found = corpus.distinct(found)
+    beatmap_ids = sorted({example.beatmap_id for example in distinct_found})
     async with factory() as session:
         async with session.begin():
             role = await _allowed(session, actor, BALANCE_REVIEWER, owners)
+            known_rev: dict[int, DuelMapRevision] = {}
+            for at in range(0, len(beatmap_ids), 500):
+                chunk = beatmap_ids[at:at + 500]
+                for rev in (await session.scalars(
+                    select(DuelMapRevision).where(DuelMapRevision.beatmap_id.in_(chunk))
+                    .order_by(DuelMapRevision.downloaded_at, DuelMapRevision.id)
+                )).all():
+                    known_rev[int(rev.beatmap_id)] = rev
+            known_hashes = sorted({rev.hash for rev in known_rev.values()})
+            analysed_by_hash: dict[str, set[str]] = {}
+            for at in range(0, len(known_hashes), 500):
+                chunk = known_hashes[at:at + 500]
+                for digest, mods in (await session.execute(
+                    select(DuelMapAnalysis.revision_hash, DuelMapAnalysis.mods).where(
+                        DuelMapAnalysis.revision_hash.in_(chunk),
+                        DuelMapAnalysis.feature_version == FEATURE_VERSION,
+                    )
+                )).all():
+                    analysed_by_hash.setdefault(digest, set()).add(mods)
+            needed_mods = set(importer.ANALYSED)
             added = 0
-            for example in corpus.distinct(found):
+            for example in distinct_found:
                 label = corpus.label(example.original_slot)
                 stage = name[:32]
                 held = await session.scalar(select(DuelTrainingExample).where(
@@ -545,9 +604,13 @@ async def add_tournament(factory, actor: int, name: str, year: int, text: str, r
                     DuelTrainingExample.beatmap_id == example.beatmap_id))
                 if held is not None:
                     continue
+                existing = known_rev.get(example.beatmap_id)
+                reused_hash = existing.hash if (existing is not None and needed_mods.issubset(analysed_by_hash.get(existing.hash, ()))) else None
+                set_id = example.beatmapset_id or (existing.beatmapset_id if existing is not None else None)
                 session.add(DuelTrainingExample(corpus_version=corpus.OWN_VERSION, source=f"own:{name}"[:256], year=year, stage=stage,
                                                 original_slot=example.original_slot, beatmap_id=example.beatmap_id,
-                                                beatmapset_id=example.beatmapset_id, normalized_label=label or corpus.EXCLUDED, conflict=False, fetched_at=now))
+                                                beatmapset_id=set_id, revision_hash=reused_hash,
+                                                normalized_label=label or corpus.EXCLUDED, conflict=False, fetched_at=now))
                 if label is not None:
                     session.add(DuelCorpusLabel(corpus_version=corpus.OWN_VERSION, year=year, stage=stage, original_slot=example.original_slot,
                                                 beatmap_id=example.beatmap_id, label=label, reviewer_id=actor, reason=reason.strip(), updated_at=now))
@@ -556,11 +619,16 @@ async def add_tournament(factory, actor: int, name: str, year: int, text: str, r
     return {"added": added, "read": len(found)}
 
 async def batches(factory, actor: int, owners: tuple[int, ...] = ()) -> list[dict[str, Any]]:
+    import copy
     from db.models.duel_catalog import DuelTrainingExample
     from services.duels import corpus, importer
 
     async with factory() as session:
         await _allowed(session, actor, BALANCE_REVIEWER, owners)
+        stamp = await _corpus_stamp(session)
+        hit = _BATCHES_CACHE.get(id(factory))
+        if hit is not None and hit[0] == stamp:
+            return copy.deepcopy(hit[1])
         labels = await importer.corpus_labels(session)
         rows = (await session.scalars(select(DuelTrainingExample).where(DuelTrainingExample.corpus_version == corpus.OWN_VERSION))).all()
         added = (await session.scalars(select(DuelAudit).where(DuelAudit.action.in_(["add_tournament", "batch_rename"])).order_by(DuelAudit.id))).all()
@@ -590,7 +658,11 @@ async def batches(factory, actor: int, owners: tuple[int, ...] = ()) -> list[dic
         for batch in found.values():
             held = people.get(batch["author"])
             batch["author"] = {"player": held.id, "name": held.osu_username, "osu_id": held.osu_user_id} if held is not None else None
-        return sorted(found.values(), key=lambda batch: (batch["added_at"] or "", batch["year"], batch["name"]), reverse=True)
+        built = sorted(found.values(), key=lambda batch: (batch["added_at"] or "", batch["year"], batch["name"]), reverse=True)
+        if len(_BATCHES_CACHE) >= 16:
+            _BATCHES_CACHE.clear()
+        _BATCHES_CACHE[id(factory)] = (stamp, built)
+        return copy.deepcopy(built)
 
 async def _batch_rows(session, name: str, year: int, beatmap_id: Optional[int]):
     from db.models.duel_catalog import DuelCorpusLabel, DuelTrainingExample
