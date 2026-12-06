@@ -11,7 +11,7 @@ except ImportError:
 from services.duels import catalog
 from services.duels.features import FEATURE_VERSION
 from services.duels.gbdt import MulticlassGBDT
-from services.duels.rules import SLOTS
+from services.duels.rules import RESERVE_SLOTS, SLOTS
 from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel,
                                        _effective_weights, _get, _matrix, _numbers, _softmax, calibrate_slot_temperatures,
                                        calibrate_temperature, checked_normaliser, levels_of, report, seen_vector, targets_of, vector)
@@ -589,14 +589,22 @@ class Judgement:
     level: Optional[str]
     refusal: Optional[str]
     top2: tuple[str, ...]
+    reserve_sure: Optional[str] = None
 
 def judge(model, example: Example) -> Judgement:
     prediction = decide(model, example)
     odds = prediction.probabilities
     ranked = tuple(sorted(odds, key=lambda name: -odds[name]))
     why = refusal(prediction)
-    return Judgement(example.slot, example.secondary, ranked[0] if ranked else OTHER, prediction.slot if why is None else None,
-                     catalog.confidence_level(prediction.probability, prediction.margin) if why is None else None, why, ranked[:2])
+    best = ranked[0] if ranked else OTHER
+    reserve_sure = None
+    if not prediction.outside and best in RESERVE_SLOTS:
+        best_prob = odds.get(best, 0.0)
+        second_prob = odds.get(ranked[1], 0.0) if len(ranked) > 1 else 0.0
+        if catalog.confidence_level(best_prob, best_prob - second_prob) == "confident":
+            reserve_sure = best
+    return Judgement(example.slot, example.secondary, best, prediction.slot if why is None else None,
+                     catalog.confidence_level(prediction.probability, prediction.margin) if why is None else None, why, ranked[:2], reserve_sure)
 
 def refusal(prediction: Prediction) -> Optional[str]:
     if prediction.outside:
@@ -622,9 +630,18 @@ def summary(judgements: list[Judgement]) -> dict[str, Any]:
     sure = [one for one in admitted if one.level == "confident"]
     unsure = [one for one in admitted if one.level == "uncertain"]
     refused = [one for one in judgements if one.slot is None]
-    found["confident"] = {"count": len(sure), "precision": _share(_right(sure), len(sure)), "share": _share(len(sure), len(judgements)),
-                          "slots": {slot: {"count": sum(1 for one in sure if one.slot == slot), "right": _right([one for one in sure if one.slot == slot])}
-                                    for slot in sorted({one.slot for one in sure})}}
+    reserve_sure = [one for one in judgements if one.reserve_sure is not None]
+    found["confident"] = {
+        "count": len(sure), "precision": _share(_right(sure), len(sure)), "share": _share(len(sure), len(judgements)),
+        "slots": {slot: {"count": sum(1 for one in sure if one.slot == slot), "right": _right([one for one in sure if one.slot == slot])}
+                  for slot in sorted({one.slot for one in sure})},
+    }
+    if reserve_sure:
+        found["confident"]["reserve_slots"] = {
+            slot: {"count": sum(1 for one in reserve_sure if one.reserve_sure == slot),
+                   "right": sum(1 for one in reserve_sure if one.reserve_sure == slot and one.truth == slot)}
+            for slot in sorted({one.reserve_sure for one in reserve_sure})
+        }
     found["admitted"] = {
         "checked": len(judgements), "count": len(admitted), "share": _share(len(admitted), len(judgements)),
         "precision": _share(_right(admitted), len(admitted)),

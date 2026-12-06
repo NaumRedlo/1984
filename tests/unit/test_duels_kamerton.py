@@ -265,3 +265,19 @@ def test_stacked_model_uses_quality_gate_gbdt_ensemble_and_calibrated_temperatur
         },
     }
     assert "DT4" in kamerton.load_model(with_retired).slots.classes
+
+
+def test_summary_tracks_confident_auto_admit_metrics_for_reserve_slots():
+    from services.duels.kamerton import Judgement, summary, trusted
+
+    judgements = [
+        Judgement("DT3", None, "DT3", None, None, "not_working", ("DT3", "DT2"), reserve_sure="DT3"),
+        Judgement("DT3", None, "DT3", None, None, "not_working", ("DT3", "DT2"), reserve_sure="DT3"),
+        Judgement("NM2", None, "DT3", None, None, "not_working", ("DT3", "NM2"), reserve_sure="DT3"),
+        Judgement("NM1", None, "NM1", "NM1", "confident", None, ("NM1", "NM3"), reserve_sure=None),
+    ]
+    report = summary(judgements)
+    assert report["confident"]["slots"] == {"NM1": {"count": 1, "right": 1}}
+    assert report["confident"]["reserve_slots"] == {"DT3": {"count": 3, "right": 2}}
+    # trusted() still admits only active duel SLOTS
+    assert "DT3" not in trusted({"test": report})
