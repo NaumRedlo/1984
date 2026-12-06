@@ -20,12 +20,36 @@ busy = asyncio.Lock()
 def held_out(set_id: int) -> bool:
     return int(hashlib.sha256(str(set_id).encode()).hexdigest(), 16) % HELD_OUT == 0
 
+async def missing_reanalysis(factory, folder: Optional[str] = None) -> int:
+    import os
+
+    from config.settings import DUEL_OSU_FOLDER
+    from db.models.duel_catalog import DuelMapAnalysis, DuelMapRevision
+    from services.duels.features import FEATURE_VERSION
+
+    target = folder or DUEL_OSU_FOLDER
+    if not target or not os.path.isdir(target):
+        return 0
+    async with factory() as session:
+        all_hashes = set((await session.scalars(select(DuelMapRevision.hash).distinct())).all())
+        done_hashes = set((await session.scalars(
+            select(DuelMapAnalysis.revision_hash).where(DuelMapAnalysis.feature_version == FEATURE_VERSION).distinct()
+        )).all())
+    return sum(1 for digest in all_hashes - done_hashes if os.path.exists(os.path.join(target, f"{digest}.osu")))
+
+
 async def unchanged(factory) -> bool:
+    from services.duels.features import FEATURE_VERSION
+
+    if await missing_reanalysis(factory) > 0:
+        return False
     found = await kamerton.examples(factory)
     async with factory() as session:
         last = await session.scalar(select(DuelModelVersion).where(DuelModelVersion.version.like(f"{NAME}-%"))
                                     .order_by(DuelModelVersion.created_at.desc()))
-    return last is not None and (last.report or {}).get("fingerprint") == kamerton.fingerprint(found)
+    if last is None or (last.body or {}).get("features") != FEATURE_VERSION:
+        return False
+    return (last.report or {}).get("fingerprint") == kamerton.fingerprint(found)
 
 async def missing_files(factory) -> int:
     from sqlalchemy import func
@@ -55,6 +79,25 @@ async def fetch_batches(factory, report, fetch=None, folder: Optional[str] = Non
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120, sock_read=30)) as session:
         return await load(mirrors.aiohttp_fetch(session))
+
+async def reanalyse_stored(factory, report, folder: Optional[str] = None) -> dict[str, int]:
+    from config.settings import DUEL_OSU_FOLDER
+    from services.duels import importer
+
+    target = folder or DUEL_OSU_FOLDER
+    missing = await missing_reanalysis(factory, target)
+    if not missing:
+        return {}
+    report(phase="fetching", fetched=0, fetch_total=missing)
+    processed = 0
+
+    def on_item(_text: str) -> None:
+        nonlocal processed
+        processed += 1
+        report(fetched=min(missing, processed))
+
+    return await importer.reanalyse(factory, target, report=on_item)
+
 
 def _people(found: list[kamerton.Example]) -> int:
     return sum(1 for example in found if example.verified or example.feedback_verified)
@@ -125,8 +168,10 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                     "secondary": sum(1 for example in examples if example.secondary),
                     "verified": sum(1 for example in corpus if example.verified),
                     "temperature": round(model.slots.temperature, 4),
+                    "slot_temperatures": model.slot_temperatures or {},
                     "quality_gate": model.quality is not None,
-                    "nonlinear_skills": model.layer.hidden_weights is not None,
+                    "gbdt_weight": round(model.gbdt_weight, 4),
+                    "gbdt_rounds": len(model.gbdt.trees) if model.gbdt is not None else 0,
                     "trusted": sorted(kamerton.trusted({"test": test_summary})),
                     "test": test_summary, "years": years, "fingerprint": printed}
     await balance.train(factory, version, model.dump(), found_report, _people(examples), now)
@@ -179,6 +224,7 @@ async def run_job(factory, name: str, steps: int = 400, now: Optional[datetime] 
             job["revision"] += 1
     try:
         await fetch_batches(factory, report)
+        await reanalyse_stored(factory, report)
         made = await train(factory, steps, now=now, report=report)
     except asyncio.CancelledError:
         job.update(state="interrupted", finished_at=utcnow().isoformat(), revision=job["revision"] + 1)

@@ -200,13 +200,13 @@ def test_kamerton_is_trusted_only_in_slots_with_enough_right_confident_answers()
     assert kamerton.trusted(None) == frozenset() and kamerton.trusted({"test": {}}) == frozenset()
 
 
-def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature():
+def test_stacked_model_uses_quality_gate_gbdt_ensemble_and_calibrated_temperature():
     import json
     from dataclasses import replace
 
     from services.duels.slot_model import OTHER
 
-    base = _examples(30)
+    base = _examples(36)
     rejected = [
         kamerton.Example(_features(**{"effective.ar": 6.0, "effective.cs": 2.0, "length_seconds": 30.0}),
                          {"NFDT": _features(), "NFHR": _features()}, OTHER, 9000 + i, 0, decided=True, verified=True)
@@ -222,7 +222,7 @@ def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature
     assert OTHER not in model.slots.classes
     assert not {"FM4", "HD4", "HR4", "DT4"} & set(model.slots.classes)
     assert model.quality is not None
-    assert model.layer.hidden_weights is not None
+    assert 0.0 <= model.gbdt_weight <= 0.70
     assert 0.70 <= model.slots.temperature <= 1.06
     assert model.quality.accepts(base[0].plain, base[0].views)
     assert not model.quality.accepts(rejected[0].plain, rejected[0].views)
@@ -230,31 +230,38 @@ def test_stacked_model_uses_quality_gate_residual_mlp_and_calibrated_temperature
 
     body = json.loads(json.dumps(model.dump()))
     assert body["slots"]["temperature"] == pytest.approx(model.slots.temperature)
-    assert "quality" in body and "hidden_weights" in body["skills"]
+    assert "quality" in body
     loaded = kamerton.load_model(body)
     assert loaded.slots.temperature == pytest.approx(model.slots.temperature)
-    assert loaded.quality is not None and loaded.layer.hidden_weights is not None
+    assert loaded.quality is not None and loaded.gbdt_weight == pytest.approx(model.gbdt_weight)
     assert loaded.quality.probability(base[0].plain, base[0].views) == pytest.approx(
         model.quality.probability(base[0].plain, base[0].views)
     )
+    sample = base[0]
+    assert kamerton.decide(loaded, sample).probabilities == pytest.approx(kamerton.decide(model, sample).probabilities)
 
-    # Legacy models without temperature, hidden MLP, or quality gate still load cleanly.
-    legacy = {
-        **{k: v for k, v in body.items() if k != "quality"},
+    # Corrupt GBDT or slot_temperatures payloads are rejected on load.
+    with pytest.raises(kamerton.BROKEN):
+        kamerton.checked({**body, "gbdt": {"width": 1, "classes": [], "base": [], "learning_rate": 0.1, "trees": []}})
+    with pytest.raises(kamerton.BROKEN):
+        kamerton.checked({**body, "slot_temperatures": {"NOT_A_SLOT": 0.9}})
+
+    # Models without optional gbdt, slot_temperatures, temperature, or quality fields still load cleanly.
+    stripped = {
+        **{k: v for k, v in body.items() if k not in ("quality", "gbdt", "gbdt_weight", "slot_temperatures")},
         "slots": {k: v for k, v in body["slots"].items() if k != "temperature"},
-        "skills": {k: v for k, v in body["skills"].items() if not k.startswith("hidden_")},
     }
-    legacy_loaded = kamerton.load_model(legacy)
-    assert legacy_loaded.slots.temperature == pytest.approx(1.0)
-    assert legacy_loaded.quality is None and legacy_loaded.layer.hidden_weights is None
-    # Saved models published before retiring DT4/HD4/HR4/FM4 must still load cleanly.
+    stripped_loaded = kamerton.load_model(stripped)
+    assert stripped_loaded.slots.temperature == pytest.approx(1.0)
+    assert stripped_loaded.quality is None and stripped_loaded.gbdt is None and stripped_loaded.slot_temperatures is None
+    # Saved models containing retired slots in classes still load cleanly.
     with_retired = {
-        **body,
+        **stripped,
         "slots": {
-            **body["slots"],
-            "classes": list(body["slots"]["classes"]) + ["DT4"],
-            "weights": list(body["slots"]["weights"]) + [[0.0] * len(body["slots"]["paths"])],
-            "bias": list(body["slots"]["bias"]) + [0.0],
+            **stripped["slots"],
+            "classes": list(stripped["slots"]["classes"]) + ["DT4"],
+            "weights": list(stripped["slots"]["weights"]) + [[0.0] * len(stripped["slots"]["paths"])],
+            "bias": list(stripped["slots"]["bias"]) + [0.0],
         },
     }
     assert "DT4" in kamerton.load_model(with_retired).slots.classes

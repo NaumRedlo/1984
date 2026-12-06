@@ -95,7 +95,24 @@ def test_the_last_note_does_not_make_a_false_peak_of_load():
     found = features.windows([0.0, 1.0, 2.0], [0.0, 1.0, 1.0], 2.0, 2.0)
     shifted = features.windows([0.0, 1.0, 1.999], [0.0, 1.0, 1.0], 1.999, 2.0)
     assert found["max"] == pytest.approx(1.0) and shifted["max"] == pytest.approx(1.0)
-    assert features.FEATURE_VERSION == "features-v3"
+    assert features.FEATURE_VERSION == "features-v4"
+
+
+def test_features_v4_separates_aim_streams_slider_tech_reading_and_variety():
+    jump_lines = [f"{80 if i % 2 else 432},{80 if (i // 2) % 2 else 304},{1000 + 250 * i},1,0" for i in range(60)]
+    stream_lines = [f"{160 + (i * 12) % 200},192,{1000 + 83 * i},1,0" for i in range(80)]
+    slider_lines = [f"{100 + (i * 60) % 300},180,{1000 + 250 * i},2,0,B|{140 + (i * 60) % 300}:120|{180 + (i * 60) % 300}:240,1,120" for i in range(40)]
+    jumps = features.analyse(parse(_map(jump_lines)))
+    streams_map = features.analyse(parse(_map(stream_lines)))
+    tech = features.analyse(parse(_map(slider_lines)))
+    assert jumps["strain"]["aim"] > streams_map["strain"]["aim"]
+    assert streams_map["strain"]["speed_aim_ratio"] > jumps["strain"]["speed_aim_ratio"]
+    assert jumps["patterns"]["jump_spacing_p90"] > 2.0
+    assert streams_map["patterns"]["long_stream_share"] > 0.8 and streams_map["patterns"]["quarter_bpm_p90"] > 170.0
+    assert tech["strain"]["slider_factor"] < jumps["strain"]["slider_factor"]
+    assert tech["sliders"]["curvature_p90"] > 0.5
+    assert "true_overlaps" in jumps["reading"] and "low_ar_density" in jumps["reading"]
+    assert 0.0 <= jumps["variety"]["balance"] <= 1.0
 
 def test_reading_counts_objects_on_screen_at_once():
     crowded = features.analyse(parse(_map(_stream(30, gap=40))))

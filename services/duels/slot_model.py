@@ -35,19 +35,26 @@ PATHS = (
     "angle_deg.median", "angle_deg.p90", "speed_px_ms.median", "speed_px_ms.p90", "speed_px_ms.p99",
     "rhythm_change.median", "rhythm_change.p90", "streams.share", "streams.chains",
     "streams.lengths.3-5", "streams.lengths.6-15", "streams.lengths.16-31", "streams.lengths.32-plus",
-    "reading.visible.median", "reading.visible.p90", "reading.overlaps", "sliders.share", "sliders.speed.median",
-    "sliders.speed.p90", "sliders.repeats", "effective.ar", "effective.cs", "effective.od", "length_seconds",
+    "reading.visible.median", "reading.visible.p90", "reading.overlaps", "reading.true_overlaps", "reading.low_ar_density",
+    "sliders.share", "sliders.speed.median", "sliders.speed.p90", "sliders.repeats",
+    "sliders.kick_share", "sliders.curvature_p90", "sliders.quarter_end_share",
+    "effective.ar", "effective.cs", "effective.od", "length_seconds",
     "aim_windows.2s.median", "aim_windows.2s.p90", "aim_windows.2s.max", "aim_windows.10s.p90", "aim_windows.30s.loaded_share",
     "tap_windows.2s.median", "tap_windows.2s.p90", "tap_windows.2s.max", "tap_windows.10s.p90", "tap_windows.30s.loaded_share",
     "snaps.triplet", "snaps.change",
+    "strain.aim", "strain.speed", "strain.speed_aim_ratio", "strain.slider_factor", "strain.peak_concentration",
+    "patterns.bpm", "patterns.quarter_bpm_p90", "patterns.jump_spacing_p90",
+    "patterns.stream_spacing_median", "patterns.stream_spacing_p90",
+    "patterns.alt_share", "patterns.burst_share", "patterns.long_stream_share",
+    "variety.style_spread", "variety.balance",
 )
 
 VIEWS = (
     ("NFDT", ("interval_ms.median", "interval_ms.p90", "speed_px_ms.median", "speed_px_ms.p90", "speed_px_ms.p99", "aim_windows.2s.p90",
               "aim_windows.2s.max", "tap_windows.2s.median", "tap_windows.2s.p90", "tap_windows.2s.max", "effective.ar", "effective.od",
-              "length_seconds")),
+              "length_seconds", "strain.aim", "strain.speed", "strain.speed_aim_ratio", "patterns.quarter_bpm_p90", "patterns.jump_spacing_p90")),
     ("NFHR", ("spacing_radii.median", "spacing_radii.p90", "speed_px_ms.p90", "aim_windows.2s.p90", "aim_windows.2s.max", "effective.cs",
-              "effective.ar", "effective.od")),
+              "effective.ar", "effective.od", "strain.aim", "strain.speed", "patterns.jump_spacing_p90", "patterns.stream_spacing_p90")),
 )
 SEEN = PATHS + tuple(f"{mods}:{path}" for mods, paths in VIEWS for path in paths)
 
@@ -61,7 +68,7 @@ def seen_vector(features: dict[str, Any], views: Optional[dict[str, dict[str, An
 def vector(features: dict[str, Any]) -> list[float]:
     found = [_get(features, path) for path in PATHS]
     objects = max(1.0, _get(features, "objects") if math.isfinite(_get(features, "objects")) else 1.0)
-    for name in ("streams.chains", "reading.overlaps", "sliders.repeats", "streams.lengths.3-5", "streams.lengths.6-15",
+    for name in ("streams.chains", "reading.overlaps", "reading.true_overlaps", "sliders.repeats", "streams.lengths.3-5", "streams.lengths.6-15",
                  "streams.lengths.16-31", "streams.lengths.32-plus"):
         index = PATHS.index(name)
         found[index] = found[index] / objects
@@ -263,6 +270,59 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
             return round(max(passing)[3], 4)
 
     return round(best_t, 4)
+
+
+def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str],
+                                classes: tuple[str, ...], base_temp: float,
+                                target_precision: float = 0.90) -> dict[str, float]:
+    if len(logits_list) < 30 or not truths:
+        return {}
+    by_slot: dict[str, list[tuple[list[float], str]]] = {}
+    for row, truth in zip(logits_list, truths):
+        best_idx = max(range(len(row)), key=row.__getitem__)
+        slot = classes[best_idx]
+        if slot in SLOTS:
+            by_slot.setdefault(slot, []).append((row, truth))
+    found: dict[str, float] = {}
+    low_t = max(0.55, round(base_temp * 0.72, 2))
+    high_t = min(1.30, round(base_temp * 1.35, 2))
+    steps = max(1, int(round((high_t - low_t) / 0.02)))
+    grid = [round(low_t + 0.02 * i, 2) for i in range(steps + 1)]
+    for slot, items in by_slot.items():
+        if len(items) < 10:
+            continue
+        def eval_t(temp: float) -> tuple[int, int]:
+            count = right = 0
+            for row, truth in items:
+                probs = _softmax([v / temp for v in row])
+                ranked = sorted(range(len(classes)), key=lambda k: -probs[k])
+                p_val = probs[ranked[0]]
+                m_val = p_val - (probs[ranked[1]] if len(ranked) > 1 else 0.0)
+                if p_val >= 0.80 and m_val >= 0.20:
+                    count += 1
+                    if truth == slot:
+                        right += 1
+            return count, right
+
+        passing = []
+        for temp in grid:
+            count, right = eval_t(temp)
+            if count >= 8 and right / count >= target_precision:
+                passing.append((count, right / count, -abs(temp - base_temp), temp))
+        if not passing:
+            for temp in grid:
+                count, right = eval_t(temp)
+                if count >= 5 and right / count >= target_precision:
+                    passing.append((count, right / count, -abs(temp - base_temp), temp))
+        if passing:
+            chosen = round(max(passing)[3], 4)
+            if abs(chosen - base_temp) >= 0.015:
+                found[slot] = chosen
+        else:
+            base_count, base_right = eval_t(base_temp)
+            if base_count >= 8 and base_right / base_count < target_precision - 0.05:
+                found[slot] = round(min(1.25, base_temp + 0.12), 4)
+    return found
 
 
 @dataclass

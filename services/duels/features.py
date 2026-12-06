@@ -4,7 +4,7 @@ from typing import Any
 
 from services.duels.osu_file import Beatmap, HitObject
 
-FEATURE_VERSION = "features-v3"
+FEATURE_VERSION = "features-v4"
 WINDOWS = (2.0, 10.0, 30.0)
 STREAM_SPREAD = 0.12
 STREAM_LEAST = 3
@@ -132,14 +132,126 @@ def windows(moments: list[float], loads: list[float], length: float, size: float
     found["longest_rest"] = longest * step
     return found
 
+def _slider_curvature(path: list[tuple[float, float]]) -> float:
+    if len(path) < 3:
+        return 0.0
+    step = max(1, len(path) // 12)
+    pts = path[::step]
+    if pts[-1] != path[-1]:
+        pts = pts + [path[-1]]
+    total = 0.0
+    for a, b, c in zip(pts, pts[1:], pts[2:]):
+        d1 = math.hypot(b[0] - a[0], b[1] - a[1])
+        d2 = math.hypot(c[0] - b[0], c[1] - b[1])
+        if d1 < 1e-4 or d2 < 1e-4:
+            continue
+        ang = _angle(a, b, c)
+        total += math.radians(max(0.0, 180.0 - ang))
+    return total
+
+
+def _weighted_peaks(sections: dict[int, float]) -> float:
+    if not sections:
+        return 0.0
+    ordered = sorted(sections.values(), reverse=True)
+    total = 0.0
+    weight = 1.0
+    for value in ordered:
+        total += value * weight
+        weight *= 0.9
+    return math.sqrt(max(0.0, total)) * 0.26
+
+
+def _strain(items: list[HitObject], times: list[float], gaps: list[float], spacing: list[float],
+            angles: list[float], size: float, rate: float) -> dict[str, float]:
+    aim_sec: dict[int, float] = {}
+    aim_circ_sec: dict[int, float] = {}
+    spd_sec: dict[int, float] = {}
+    tot_sec: dict[int, float] = {}
+    cur_aim = cur_aim_circ = cur_spd = 0.0
+    for index in range(1, len(items)):
+        dt = max(0.045, (times[index] - times[index - 1]) / 1000.0)
+        aim_decay = 0.15 ** dt
+        spd_decay = 0.30 ** dt
+        jump_vel = spacing[index - 1] / max(0.05, dt)
+        angle_bonus = 1.0 + (0.35 * max(0.0, (120.0 - angles[index - 2]) / 120.0) if index >= 2 else 0.0)
+        prev = items[index - 1]
+        slider_vel = 0.0
+        if prev.kind == "slider":
+            s_dur = max(0.05, (prev.end_time - prev.time) / (1000.0 * rate))
+            slider_vel = (prev.length * prev.repeats) / (2.0 * max(1.0, size) * s_dur)
+        cur_aim_circ = cur_aim_circ * aim_decay + jump_vel * angle_bonus
+        cur_aim = cur_aim * aim_decay + jump_vel * angle_bonus + 0.65 * slider_vel
+        rhythm_mult = 1.0
+        if index >= 2 and gaps[index - 1] > 0 and gaps[index - 2] > 0:
+            rhythm_mult += 0.35 * min(1.5, abs(math.log(gaps[index - 1] / gaps[index - 2])))
+        flow_bonus = 1.0 + (0.25 * min(2.0, spacing[index - 1]) if dt <= 0.14 else 0.0)
+        cur_spd = cur_spd * spd_decay + (1.0 / dt) * rhythm_mult * flow_bonus
+        sec = int(times[index] // 400.0)
+        if cur_aim > aim_sec.get(sec, 0.0):
+            aim_sec[sec] = cur_aim
+        if cur_aim_circ > aim_circ_sec.get(sec, 0.0):
+            aim_circ_sec[sec] = cur_aim_circ
+        if cur_spd > spd_sec.get(sec, 0.0):
+            spd_sec[sec] = cur_spd
+        combined = cur_aim + cur_spd
+        if combined > tot_sec.get(sec, 0.0):
+            tot_sec[sec] = combined
+    aim_rating = _weighted_peaks(aim_sec)
+    aim_circ_rating = _weighted_peaks(aim_circ_sec)
+    speed_rating = _weighted_peaks(spd_sec)
+    slider_factor = max(0.3, min(1.0, aim_circ_rating / max(0.1, aim_rating))) if aim_rating > 0 else 1.0
+    speed_aim_ratio = speed_rating / max(0.1, aim_rating) if aim_rating > 0 else 0.0
+    sec_vals = list(tot_sec.values())
+    peak_conc = (max(sec_vals) / max(1e-6, _percentile(sec_vals, 0.90))) if sec_vals else 1.0
+    return {
+        "aim": round(aim_rating, 4),
+        "speed": round(speed_rating, 4),
+        "speed_aim_ratio": round(speed_aim_ratio, 4),
+        "slider_factor": round(slider_factor, 4),
+        "peak_concentration": round(min(5.0, peak_conc), 4),
+    }
+
+
+def _variety(seconds: list[float], items: list[HitObject], aim_load: list[float], tap_load: list[float],
+             aim_rating: float, speed_rating: float) -> dict[str, float]:
+    balance = min(aim_rating, speed_rating) / max(0.1, max(aim_rating, speed_rating)) if max(aim_rating, speed_rating) > 0 else 0.0
+    if len(seconds) < 20:
+        return {"style_spread": 0.0, "balance": round(balance, 4)}
+    start = seconds[0]
+    buckets: dict[int, list[int]] = {}
+    for idx, moment in enumerate(seconds):
+        buckets.setdefault(int((moment - start) // 30.0), []).append(idx)
+    slider_shares, fast_shares, aim_means = [], [], []
+    for idxs in buckets.values():
+        if len(idxs) < 10:
+            continue
+        slider_shares.append(sum(1 for i in idxs if items[i].kind == "slider") / len(idxs))
+        fast_shares.append(sum(1 for i in idxs if tap_load[i] >= 8.0) / len(idxs))
+        aim_means.append(sum(aim_load[i] for i in idxs) / len(idxs))
+    if len(aim_means) < 2:
+        return {"style_spread": 0.0, "balance": round(balance, 4)}
+    mean_aim = sum(aim_means) / len(aim_means)
+    aim_std = math.sqrt(sum((v - mean_aim) ** 2 for v in aim_means) / len(aim_means))
+    aim_cv = aim_std / max(1e-6, mean_aim)
+    style_spread = 0.5 * ((max(slider_shares) - min(slider_shares)) + (max(fast_shares) - min(fast_shares))) + 0.25 * min(2.0, aim_cv)
+    return {"style_spread": round(style_spread, 4), "balance": round(balance, 4)}
+
+
 def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
     cs, ar, od, rate, flip = apply_mods(beatmap, mods)
     size = radius(cs)
     items = [item for item in beatmap.objects if item.kind != "spinner"]
     times = [item.time / rate for item in items]
     seconds = [moment / 1000 for moment in times]
+    reds = [point for point in beatmap.timing if point.uninherited]
     gaps, distances, spacing, angles, speeds = [], [], [], [], []
+    eff_beats: list[float] = []
+    red_at = 0
     for index in range(1, len(items)):
+        while red_at + 1 < len(reds) and reds[red_at + 1].time <= items[index - 1].time + 1:
+            red_at += 1
+        eff_beats.append((reds[red_at].beat_length / rate) if reds else 0.0)
         gap = max(1.0, times[index] - (items[index - 1].end_time / rate))
         jump = math.dist(_end(items[index - 1], flip), _start(items[index], flip))
         gaps.append(times[index] - times[index - 1])
@@ -154,15 +266,63 @@ def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
             for low, high in STREAM_BINS}
     window_ms = preempt(ar)
     visible = []
+    true_overlaps = 0
+    starts = [_start(item, flip) for item in items]
     for index, moment in enumerate(times):
         visible.append(sum(1 for other in times[index:index + 40] if other - moment < window_ms))
+        for j in range(index + 1, min(len(items), index + 25)):
+            dt_ms = times[j] - moment
+            if dt_ms > 0.95 * window_ms:
+                break
+            if dt_ms >= 0.35 * window_ms and math.dist(starts[index], starts[j]) < 2.5 * size:
+                true_overlaps += 1
     overlaps = sum(1 for index in range(1, len(items)) if distances[index - 1] < 2 * size and gaps[index - 1] > window_ms / 2)
+    low_ar_density = _percentile([float(v) for v in visible], 0.9) * max(0.0, (9.5 - ar) / 3.0)
     sliders = [item for item in items if item.kind == "slider"]
     slider_speed = [item.length * item.repeats / max(1.0, (item.end_time - item.time) / rate) for item in sliders]
+    slider_curv = [_slider_curvature(item.path) for item in sliders]
+    kick_sliders = 0
+    quarter_ends = 0
+    slider_transitions = 0
+    red_s = 0
+    for idx, item in enumerate(items):
+        while red_s + 1 < len(reds) and reds[red_s + 1].time <= item.time + 1:
+            red_s += 1
+        beat_ms = (reds[red_s].beat_length / rate) if reds else 0.0
+        if item.kind == "slider":
+            s_dur_ms = max(0.0, (item.end_time - item.time) / rate)
+            if item.repeats == 1 and ((beat_ms > 0 and s_dur_ms <= 0.30 * beat_ms) or item.length <= 2.2 * size):
+                kick_sliders += 1
+            if idx + 1 < len(items) and beat_ms > 0:
+                slider_transitions += 1
+                end_gap = times[idx + 1] - (item.end_time / rate)
+                if 0.05 * beat_ms <= end_gap <= 0.34 * beat_ms:
+                    quarter_ends += 1
+    bpms = [60000.0 / b for b in eff_beats if b > 0]
+    jump_spacings, stream_spacings, quarter_bpms = [], [], []
+    is_half: list[bool] = []
+    for gap, sp, beat_ms in zip(gaps, spacing, eff_beats):
+        if beat_ms <= 0:
+            is_half.append(False)
+            continue
+        if 0.36 * beat_ms < gap <= 1.10 * beat_ms:
+            jump_spacings.append(sp)
+            is_half.append(0.38 * beat_ms <= gap <= 0.62 * beat_ms)
+        else:
+            is_half.append(False)
+            if 0.12 * beat_ms <= gap <= 0.36 * beat_ms and gap > 1.0:
+                stream_spacings.append(sp)
+                quarter_bpms.append(15000.0 / gap)
+    alt_pairs = sum(1 for a, b in zip(is_half, is_half[1:]) if a and b)
+    alt_share = alt_pairs / max(1, len(is_half) - 1)
+    burst_share = sum(length for length in chains if length <= 8) / max(1, len(circles))
+    long_stream_share = sum(length for length in chains if length >= 12) / max(1, len(circles))
     length = (seconds[-1] - seconds[0]) if len(seconds) > 1 else 0.0
     aim_load = [0.0] + [speed for speed in speeds]
     tap_load = [0.0] + [1000 / max(1.0, gap) for gap in gaps]
     rhythm = [abs(math.log(gaps[i] / gaps[i - 1])) for i in range(1, len(gaps)) if gaps[i] > 0 and gaps[i - 1] > 0]
+    strain_stats = _strain(items, times, gaps, spacing, angles, size, rate)
+    variety_stats = _variety(seconds, items, aim_load, tap_load, strain_stats["aim"], strain_stats["speed"])
     return {
         "version": FEATURE_VERSION,
         "mods": mods,
@@ -177,9 +337,25 @@ def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
         "rhythm_change": _summary(rhythm),
         "snaps": snaps(beatmap),
         "streams": {"chains": len(chains), "objects": sum(chains), "share": sum(chains) / max(1, len(circles)), "lengths": bins},
-        "reading": {"visible": _summary([float(v) for v in visible]), "preempt_ms": round(window_ms, 1), "overlaps": overlaps},
+        "reading": {"visible": _summary([float(v) for v in visible]), "preempt_ms": round(window_ms, 1),
+                    "overlaps": overlaps, "true_overlaps": true_overlaps, "low_ar_density": round(low_ar_density, 4)},
         "sliders": {"share": len(sliders) / max(1, len(items)), "speed": _summary(slider_speed),
-                    "repeats": sum(item.repeats - 1 for item in sliders)},
+                    "repeats": sum(item.repeats - 1 for item in sliders),
+                    "kick_share": round(kick_sliders / max(1, len(sliders)), 4),
+                    "curvature_p90": round(_percentile(slider_curv, 0.9), 4),
+                    "quarter_end_share": round(quarter_ends / max(1, slider_transitions), 4)},
+        "strain": strain_stats,
+        "patterns": {
+            "bpm": round(median(bpms), 2) if bpms else 0.0,
+            "quarter_bpm_p90": round(_percentile(quarter_bpms, 0.9), 2),
+            "jump_spacing_p90": round(_percentile(jump_spacings, 0.9), 4),
+            "stream_spacing_median": round(median(stream_spacings), 4) if stream_spacings else 0.0,
+            "stream_spacing_p90": round(_percentile(stream_spacings, 0.9), 4),
+            "alt_share": round(alt_share, 4),
+            "burst_share": round(burst_share, 4),
+            "long_stream_share": round(long_stream_share, 4),
+        },
+        "variety": variety_stats,
         "aim_windows": {f"{int(size_s)}s": windows(seconds, aim_load, length, size_s) for size_s in WINDOWS},
         "tap_windows": {f"{int(size_s)}s": windows(seconds, tap_load, length, size_s) for size_s in WINDOWS},
     }

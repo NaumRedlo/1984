@@ -10,9 +10,11 @@ except ImportError:
 
 from services.duels import catalog
 from services.duels.features import FEATURE_VERSION
+from services.duels.gbdt import MulticlassGBDT
 from services.duels.rules import SLOTS
-from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel, _get, _matrix,
-                                       _numbers, _softmax, calibrate_temperature, checked_normaliser, levels_of, report, seen_vector, targets_of, vector)
+from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel,
+                                       _effective_weights, _get, _matrix, _numbers, _softmax, calibrate_slot_temperatures,
+                                       calibrate_temperature, checked_normaliser, levels_of, report, seen_vector, targets_of, vector)
 
 SKILLS = ("aim", "stream", "alt", "speed", "burst", "tech", "reading", "gimmick", "precision", "mix")
 MODS = ("NM", "HD", "HR", "DT", "FM")
@@ -27,16 +29,16 @@ PARTS: dict[str, tuple[str, dict[str, float]]] = {
     "TB": ("NM", {"mix": 1.0}),
 }
 SIGNATURES: dict[str, tuple[tuple[str, float], ...]] = {
-    "aim": (("spacing_radii.median", 1.0), ("speed_px_ms.median", 1.0), ("spacing_radii.p90", 1.0), ("angle_deg.median", -1.0)),
-    "stream": (("tap_windows.10s.p90", 1.0), ("tap_windows.2s.p90", 1.0), ("interval_ms.median", -1.0), ("angle_deg.median", 1.0)),
-    "alt": (("sliders.speed.median", 1.0), ("sliders.speed.p90", 1.0), ("aim_windows.2s.median", 1.0), ("speed_px_ms.p90", 1.0)),
-    "speed": (("speed_px_ms.median", -1.0), ("spacing_radii.p90", -1.0), ("reading.visible.p90", 1.0)),
-    "burst": (("aim_windows.2s.p90", -1.0), ("aim_windows.10s.p90", -1.0), ("speed_px_ms.p99", -1.0)),
-    "tech": (("sliders.share", 1.0), ("sliders.speed.p90", 1.0), ("streams.chains", -1.0), ("speed_px_ms.p90", 1.0)),
-    "reading": (("effective.ar", -1.0), ("reading.visible.median", 1.0), ("streams.chains", 1.0), ("sliders.share", -1.0)),
-    "gimmick": (("effective.ar", -1.0), ("effective.od", -1.0), ("aim_windows.2s.median", -1.0)),
-    "precision": (("effective.cs", 1.0), ("length_seconds", -1.0), ("aim_windows.2s.max", -1.0)),
-    "mix": (("length_seconds", 1.0), ("aim_windows.2s.max", 1.0), ("tap_windows.2s.max", 1.0)),
+    "aim": (("spacing_radii.median", 1.0), ("speed_px_ms.median", 1.0), ("spacing_radii.p90", 1.0), ("strain.aim", 1.0), ("patterns.jump_spacing_p90", 1.0)),
+    "stream": (("tap_windows.10s.p90", 1.0), ("tap_windows.2s.p90", 1.0), ("interval_ms.median", -1.0), ("patterns.stream_spacing_p90", 1.0), ("patterns.long_stream_share", 1.0)),
+    "alt": (("patterns.alt_share", 1.0), ("sliders.speed.median", 1.0), ("sliders.speed.p90", 1.0), ("aim_windows.2s.median", 1.0)),
+    "speed": (("strain.speed", 1.0), ("strain.speed_aim_ratio", 1.0), ("patterns.quarter_bpm_p90", 1.0), ("patterns.long_stream_share", 1.0)),
+    "burst": (("patterns.burst_share", 1.0), ("patterns.quarter_bpm_p90", 1.0), ("streams.lengths.3-5", 1.0), ("patterns.long_stream_share", -1.0)),
+    "tech": (("sliders.share", 1.0), ("sliders.kick_share", 1.0), ("sliders.curvature_p90", 1.0), ("sliders.quarter_end_share", 1.0), ("strain.slider_factor", -1.0)),
+    "reading": (("effective.ar", -1.0), ("reading.low_ar_density", 1.0), ("reading.true_overlaps", 1.0), ("reading.visible.median", 1.0)),
+    "gimmick": (("effective.ar", -1.0), ("effective.od", -1.0), ("rhythm_change.p90", 1.0), ("snaps.change", 1.0)),
+    "precision": (("effective.cs", 1.0), ("spacing_radii.p90", 1.0), ("strain.aim", 1.0), ("length_seconds", -1.0)),
+    "mix": (("length_seconds", 1.0), ("variety.style_spread", 1.0), ("variety.balance", 1.0), ("aim_windows.2s.max", 1.0), ("tap_windows.2s.max", 1.0)),
 }
 REASON_SKILLS: dict[str, dict[str, float]] = {
     "jumps": {"aim": 1.0}, "turns": {"aim": 0.5, "tech": 0.5}, "streams": {"stream": 1.0}, "bursts": {"burst": 1.0},
@@ -270,58 +272,9 @@ class SkillModModel:
         slot = best if best in SLOTS and not outside else None
         return Prediction(slot, probability, margin, probabilities, outside)
 
-SKILL_HIDDEN = 24
 QUALITY_THRESHOLD = 0.15
 QUALITY_MIN_EACH = 5
-
-
-def _fit_skill_mlp(rows: list[list[float]], targets: list[list[float]], sample_weights: list[float],
-                   strength: float, steps: int, progress=None) -> tuple[list[list[float]], list[float], list[list[float]], list[float], list[list[float]]]:
-    X = np.asarray(rows, dtype=np.float64)
-    Y = np.asarray(targets, dtype=np.float64)
-    sw = np.asarray(sample_weights, dtype=np.float64)[:, None]
-    total_w = float(np.sum(sw)) or 1.0
-    width, classes = X.shape[1], Y.shape[1]
-    hidden = SKILL_HIDDEN
-    rng = np.random.default_rng(1984 + width * 31 + classes)
-    W = np.zeros((classes, width), dtype=np.float64)
-    b = np.zeros(classes, dtype=np.float64)
-    W_h = rng.normal(0.0, 1.0 / math.sqrt(max(1, width)), size=(hidden, width))
-    b_h = np.zeros(hidden, dtype=np.float64)
-    W_o = np.zeros((classes, hidden), dtype=np.float64)
-    params = [W, b, W_h, b_h, W_o]
-    m_buf = [np.zeros_like(p) for p in params]
-    v_buf = [np.zeros_like(p) for p in params]
-    beta1, beta2, eps = 0.9, 0.999, 1e-8
-    lr = 0.025
-    nl_strength = strength * 2.5
-    tick = max(1, steps // 100)
-    for step in range(1, steps + 1):
-        z_h = X @ W_h.T + b_h
-        a_h = np.tanh(z_h)
-        logits = X @ W.T + b + a_h @ W_o.T
-        logits -= np.max(logits, axis=1, keepdims=True)
-        exp = np.exp(logits)
-        probs = exp / np.sum(exp, axis=1, keepdims=True)
-        err = (probs - Y) * sw
-        g_b = np.sum(err, axis=0) / total_w
-        g_W = (err.T @ X) / total_w + strength * W
-        g_Wo = (err.T @ a_h) / total_w + nl_strength * W_o
-        dh = (err @ W_o) * (1.0 - a_h * a_h)
-        g_bh = np.sum(dh, axis=0) / total_w
-        g_Wh = (dh.T @ X) / total_w + nl_strength * W_h
-        grads = [g_W, g_b, g_Wh, g_bh, g_Wo]
-        b1_corr = 1.0 - beta1 ** step
-        b2_corr = 1.0 - beta2 ** step
-        for idx, (param, grad) in enumerate(zip(params, grads)):
-            m_buf[idx] = beta1 * m_buf[idx] + (1.0 - beta1) * grad
-            v_buf[idx] = beta2 * v_buf[idx] + (1.0 - beta2) * (grad * grad)
-            m_hat = m_buf[idx] / b1_corr
-            v_hat = v_buf[idx] / b2_corr
-            param -= lr * m_hat / (np.sqrt(v_hat) + eps)
-        if progress is not None and (step % tick == 0 or step == steps):
-            progress(step)
-    return W.tolist(), b.tolist(), W_h.tolist(), b_h.tolist(), W_o.tolist()
+GBDT_WEIGHTS = (0.0, 0.25, 0.40, 0.55, 0.70)
 
 
 @dataclass
@@ -329,9 +282,6 @@ class SkillLayer:
     norm: Normaliser
     weights: list[list[float]]
     bias: list[float]
-    hidden_weights: Optional[list[list[float]]] = None
-    hidden_bias: Optional[list[float]] = None
-    hidden_out: Optional[list[list[float]]] = None
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float, steps: int, rate: float, progress=None) -> "SkillLayer":
@@ -340,9 +290,6 @@ class SkillLayer:
         rows = [cls.row_of(norm, example.plain) for example in skill_examples]
         targets = [[example.skills().get(skill, 0.0) for skill in SKILLS] for example in skill_examples]
         weights = [example.weight() for example in skill_examples]
-        if np is not None and len(skill_examples) >= 24:
-            W, b, W_h, b_h, W_o = _fit_skill_mlp(rows, targets, weights, strength, steps, progress)
-            return cls(norm, W, b, W_h, b_h, W_o)
         W, b = fit_softmax(rows, targets, strength, steps, rate, progress, sample_weights=weights)
         return cls(norm, W, b)
 
@@ -353,11 +300,7 @@ class SkillLayer:
 
     def skills(self, plain: dict[str, Any]) -> list[float]:
         row = self.row_of(self.norm, plain)
-        logits = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)]
-        if self.hidden_weights is not None and self.hidden_bias is not None and self.hidden_out is not None:
-            act = [math.tanh(hb + sum(w * x for w, x in zip(hw, row))) for hw, hb in zip(self.hidden_weights, self.hidden_bias)]
-            logits = [logit + sum(w * a for w, a in zip(wo, act)) for logit, wo in zip(logits, self.hidden_out)]
-        return _softmax(logits)
+        return _softmax([b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)])
 
     def both(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> list[float]:
         return self.skills(plain) + self.skills(views.get("NFDT") or plain)
@@ -418,6 +361,19 @@ class StackedModel:
     slots: SlotModel
     version: str = VERSION + "-stacked"
     quality: Optional[QualityGate] = None
+    gbdt: Optional[MulticlassGBDT] = None
+    gbdt_weight: float = 0.0
+    slot_temperatures: Optional[dict[str, float]] = None
+
+    @staticmethod
+    def _oof_nll(logits_list: list[list[float]], targets: list[list[float]], weights: list[float]) -> float:
+        total_w = sum(weights) or 1.0
+        loss = 0.0
+        for row, tgt, w in zip(logits_list, targets, weights):
+            top = max(row)
+            lse = top + math.log(sum(math.exp(v - top) for v in row))
+            loss -= w * sum(t * (v - lse) for t, v in zip(tgt, row) if t)
+        return loss / total_w
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float = 0.01, steps: int = 300, rate: float = 0.5, progress=None) -> "StackedModel":
@@ -443,9 +399,12 @@ class StackedModel:
         slots = SlotModel.fit(rows, labels, strength, steps, rate, paths=SEEN + SKILL_PATHS,
                               also=also, share=shares, progress=reporter(STACK_FOLDS),
                               sample_weights=sample_weights, class_balance=CLASS_BALANCE)
-        oof_logits, oof_targets, oof_weights, oof_truths = [], [], [], []
+        full_targets = targets_of(labels, slots.classes, also, shares)
+        oof_lin, oof_gbdt, oof_targets, oof_weights, oof_truths = [], [], [], [], []
+        cal_rounds = max(8, min(25, steps // 14))
+        full_rounds = max(10, min(35, steps // 10))
+        has_oof_gbdt = True
         if len(sets) >= STACK_FOLDS and len(known) >= 12:
-            full_targets = targets_of(labels, slots.classes, also, shares)
             cal_steps = steps if np is not None else max(40, steps // 2)
             for fold in range(STACK_FOLDS):
                 held = {set_id for at, set_id in enumerate(sets) if at % STACK_FOLDS == fold}
@@ -453,43 +412,90 @@ class StackedModel:
                 va_idx = [at for at, ex in enumerate(known) if ex.set_id in held]
                 if not tr_idx or not va_idx or len({labels[i] for i in tr_idx}) < 2:
                     continue
+                tr_labels = [labels[i] for i in tr_idx]
+                tr_also = [also[i] for i in tr_idx]
+                tr_shares = [shares[i] for i in tr_idx]
+                tr_sw = [sample_weights[i] for i in tr_idx]
                 fold_model = SlotModel.fit(
-                    [rows[i] for i in tr_idx], [labels[i] for i in tr_idx], strength, cal_steps, rate,
-                    paths=SEEN + SKILL_PATHS, also=[also[i] for i in tr_idx], share=[shares[i] for i in tr_idx],
-                    sample_weights=[sample_weights[i] for i in tr_idx], class_balance=CLASS_BALANCE,
+                    [rows[i] for i in tr_idx], tr_labels, strength, cal_steps, rate,
+                    paths=SEEN + SKILL_PATHS, also=tr_also, share=tr_shares,
+                    sample_weights=tr_sw, class_balance=CLASS_BALANCE,
                 )
+                tr_std = [fold_model.normaliser.apply(rows[i]) for i in tr_idx]
+                tr_targets = targets_of(tr_labels, fold_model.classes, tr_also, tr_shares)
+                tr_eff = _effective_weights(tr_labels, tr_sw, CLASS_BALANCE)
+                fold_gbdt = MulticlassGBDT.fit(tr_std, tr_targets, fold_model.classes, sample_weights=tr_eff, rounds=cal_rounds)
+                if fold_gbdt is None:
+                    has_oof_gbdt = False
                 class_index = {name: idx for idx, name in enumerate(fold_model.classes)}
                 for i in va_idx:
                     if labels[i] not in class_index:
                         continue
-                    _, scores = fold_model.raw_scores(rows[i])
+                    row_std, scores = fold_model.raw_scores(rows[i])
+                    g_scores = fold_gbdt.raw_scores(row_std) if fold_gbdt is not None else None
                     base_ar, hr_cs = known[i].gates()
-                    aligned = []
+                    aligned_lin, aligned_gbdt = [], []
                     for c in slots.classes:
                         if (c == "HD2" and base_ar > HD2_MOST_AR) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
-                            aligned.append(-100.0)
+                            aligned_lin.append(-100.0)
+                            aligned_gbdt.append(-100.0)
                         elif c in class_index:
-                            aligned.append(scores[class_index[c]])
+                            aligned_lin.append(scores[class_index[c]])
+                            aligned_gbdt.append(g_scores[class_index[c]] if g_scores is not None else scores[class_index[c]])
                         else:
-                            aligned.append(-10.0)
-                    oof_logits.append(aligned)
+                            aligned_lin.append(-10.0)
+                            aligned_gbdt.append(-10.0)
+                    oof_lin.append(aligned_lin)
+                    oof_gbdt.append(aligned_gbdt)
                     oof_targets.append(full_targets[i])
                     oof_weights.append(sample_weights[i])
                     oof_truths.append(labels[i])
-            if oof_logits:
-                slots.temperature = calibrate_temperature(
-                    oof_logits, oof_targets, oof_weights,
-                    truths=oof_truths, classes=slots.classes, target_precision=TRUSTED_PRECISION,
-                )
+
+        gbdt_weight = 0.0
+        slot_temperatures: dict[str, float] = {}
+        if oof_lin:
+            if has_oof_gbdt and len(oof_gbdt) == len(oof_lin):
+                def blended(w: float) -> list[list[float]]:
+                    if w <= 0.0:
+                        return oof_lin
+                    return [[(1.0 - w) * a + w * b for a, b in zip(la, lb)] for la, lb in zip(oof_lin, oof_gbdt)]
+                gbdt_weight = min(GBDT_WEIGHTS, key=lambda w: cls._oof_nll(blended(w), oof_targets, oof_weights))
+                oof_logits = blended(gbdt_weight)
+            else:
+                oof_logits = oof_lin
+            slots.temperature = calibrate_temperature(
+                oof_logits, oof_targets, oof_weights,
+                truths=oof_truths, classes=slots.classes, target_precision=TRUSTED_PRECISION,
+            )
+            slot_temperatures = calibrate_slot_temperatures(
+                oof_logits, oof_truths, slots.classes, slots.temperature, target_precision=TRUSTED_PRECISION,
+            )
+
+        gbdt: Optional[MulticlassGBDT] = None
+        if gbdt_weight > 0.0:
+            full_std = [slots.normaliser.apply(r) for r in rows]
+            full_eff = _effective_weights(labels, sample_weights, CLASS_BALANCE)
+            gbdt = MulticlassGBDT.fit(full_std, full_targets, slots.classes, sample_weights=full_eff, rounds=full_rounds)
+            if gbdt is None:
+                gbdt_weight = 0.0
+
         quality = QualityGate.fit(known, rejected)
-        return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots, quality=quality)
+        return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots,
+                   quality=quality, gbdt=gbdt, gbdt_weight=gbdt_weight, slot_temperatures=slot_temperatures or None)
 
     def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
         raw = seen_vector(features, views) + self.layer.both(features, views or {})
         model = self.slots
         row, scores = model.raw_scores(raw)
-        temp = model.temperature if model.temperature > 0 else 1.0
+        if self.gbdt is not None and self.gbdt_weight > 0.0:
+            g_scores = self.gbdt.raw_scores(row)
+            w = self.gbdt_weight
+            scores = [(1.0 - w) * ls + w * gs for ls, gs in zip(scores, g_scores)]
         allowed = [(name != "HD2" or base_ar <= HD2_MOST_AR) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
+        masked = [score if ok else -math.inf for score, ok in zip(scores, allowed)]
+        best_raw = max(range(len(model.classes)), key=masked.__getitem__)
+        base_temp = model.temperature if model.temperature > 0 else 1.0
+        temp = (self.slot_temperatures or {}).get(model.classes[best_raw], base_temp)
         probabilities = _softmax([score / temp if ok else -math.inf for score, ok in zip(scores, allowed)])
         ranked = sorted(range(len(model.classes)), key=lambda k: -probabilities[k])
         best = ranked[0]
@@ -507,14 +513,15 @@ class StackedModel:
             "names": list(SKILLS), "weights": layer.weights, "bias": layer.bias,
             "centre": layer.norm.centre, "spread": layer.norm.spread, "low": layer.norm.low, "high": layer.norm.high,
         }
-        if layer.hidden_weights is not None and layer.hidden_bias is not None and layer.hidden_out is not None:
-            skills_body["hidden_weights"] = layer.hidden_weights
-            skills_body["hidden_bias"] = layer.hidden_bias
-            skills_body["hidden_out"] = layer.hidden_out
         out: dict[str, Any] = {"kind": "stacked", "version": self.version, "features": FEATURE_VERSION,
                                "slots": self.slots.dump(), "skills": skills_body}
         if self.quality is not None:
             out["quality"] = self.quality.dump()
+        if self.gbdt is not None and self.gbdt_weight > 0.0:
+            out["gbdt"] = self.gbdt.dump()
+            out["gbdt_weight"] = self.gbdt_weight
+        if self.slot_temperatures:
+            out["slot_temperatures"] = dict(self.slot_temperatures)
         return out
 
     @classmethod
@@ -523,21 +530,27 @@ class StackedModel:
         if body.get("features") != FEATURE_VERSION or tuple(skills.get("names") or ()) != SKILLS or tuple(slots.get("paths") or ()) != SEEN + SKILL_PATHS:
             raise ValueError("model was built for other features")
         width = len(PATHS) + len(SKILLS)
-        hw = skills.get("hidden_weights")
-        hb = skills.get("hidden_bias")
-        ho = skills.get("hidden_out")
-        if hw is not None or hb is not None or ho is not None:
-            if not isinstance(hb, list) or not hb:
-                raise ValueError("skill hidden bias does not fit the model")
-            hidden_size = len(hb)
-            hw = _matrix(hw, hidden_size, width, "skill hidden weights")
-            hb = _numbers(hb, hidden_size, "skill hidden bias")
-            ho = _matrix(ho, len(SKILLS), hidden_size, "skill hidden out")
         layer = SkillLayer(checked_normaliser(skills, len(PATHS)), _matrix(skills["weights"], len(SKILLS), width, "skill weights"),
-                           _numbers(skills["bias"], len(SKILLS), "skill bias"), hw, hb, ho)
+                           _numbers(skills["bias"], len(SKILLS), "skill bias"))
         model = SlotModel.load({"version": body.get("version", VERSION), **slots, "features": FEATURE_VERSION}, allowed=(SEEN + SKILL_PATHS,))
         quality = QualityGate.load(body["quality"]) if body.get("quality") is not None else None
-        return cls(layer, model, body.get("version", VERSION + "-stacked"), quality)
+        gbdt = MulticlassGBDT.load(body["gbdt"], len(model.paths), model.classes) if body.get("gbdt") is not None else None
+        raw_gw = body.get("gbdt_weight", 0.0)
+        if isinstance(raw_gw, bool) or not isinstance(raw_gw, (int, float)) or not 0.0 <= float(raw_gw) <= 1.0:
+            raise ValueError("gbdt weight does not fit the model")
+        gbdt_weight = float(raw_gw) if gbdt is not None else 0.0
+        raw_st = body.get("slot_temperatures")
+        slot_temperatures: Optional[dict[str, float]] = None
+        if raw_st is not None:
+            if not isinstance(raw_st, dict):
+                raise ValueError("slot temperatures do not fit the model")
+            parsed: dict[str, float] = {}
+            for k, v in raw_st.items():
+                if not isinstance(k, str) or k not in SLOTS or isinstance(v, bool) or not isinstance(v, (int, float)) or not 0.1 <= float(v) <= 10.0:
+                    raise ValueError("slot temperature does not fit the model")
+                parsed[k] = float(v)
+            slot_temperatures = parsed or None
+        return cls(layer, model, body.get("version", VERSION + "-stacked"), quality, gbdt, gbdt_weight, slot_temperatures)
 
 def load_model(body: dict[str, Any]):
     return StackedModel.load(body) if body.get("kind") == "stacked" else SlotModel.load(body)
