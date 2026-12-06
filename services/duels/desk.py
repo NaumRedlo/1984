@@ -273,11 +273,25 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
                            "slot": slot, "secondary": catalog.secondary_of(assignment), **_graded(assignment),
                            "state": assignment.state if assignment is not None else None, "opinions": True, "feedback": True},
                           int(review.beatmap_id), review.revision_hash, slot))
+        slot_counts = dict((await session.execute(
+            select(DuelMapAssignment.slot, func.count(DuelMapAssignment.beatmap_id))
+            .where(DuelMapAssignment.state.in_((catalog.HUMAN_APPROVED, catalog.AUTO_ASSIGNED)),
+                   DuelMapAssignment.admitted.is_(True), DuelMapAssignment.slot.is_not(None))
+            .group_by(DuelMapAssignment.slot)
+        )).all())
         current = (DuelMapRevision.beatmap_id == DuelMapAssignment.beatmap_id) & (DuelMapRevision.hash == DuelMapAssignment.revision_hash)
         unsure = (await session.execute(select(DuelMapAssignment, DuelMapRevision).join(DuelMapRevision, current, isouter=True)
                                         .where(DuelMapAssignment.state == catalog.AUTO_ASSIGNED, DuelMapAssignment.admitted.is_(True))
-                                        .order_by(DuelMapAssignment.confidence, DuelMapAssignment.margin))).all()
-        for assignment, revision in sorted(unsure, key=lambda row: not (row[1] is not None and catalog.doubted(row[1]))):
+                                        .order_by(DuelMapAssignment.margin, DuelMapAssignment.confidence))).all()
+        for assignment, revision in sorted(
+            unsure,
+            key=lambda row: (
+                not (row[1] is not None and catalog.doubted(row[1])),
+                slot_counts.get(row[0].slot, 0),
+                row[0].margin if row[0].margin is not None else 1.0,
+                row[0].confidence if row[0].confidence is not None else 1.0,
+            ),
+        ):
             if len(found) >= QUEUE_MOST:
                 break
             if int(assignment.beatmap_id) in seen or (revision is not None and catalog.barred(revision)):

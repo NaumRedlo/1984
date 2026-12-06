@@ -302,6 +302,47 @@ async def _reanalysed(factory, folder: str, digest: str, wanted: list[str], now:
 HUNT_MOST = 5
 HUNT_DEPTH = 20
 DT_STARS = 1.4
+TB_MIN_LENGTH = 210
+DT_MIN_LENGTH = 75
+
+
+def fits_slot(entry: dict[str, Any], slot: str) -> bool:
+    ar = entry.get("ar")
+    cs = entry.get("cs")
+    length = int(entry.get("length") or 0)
+    if slot == "HD2":
+        return ar is None or float(ar) <= 8.5
+    if slot == "HR2":
+        return cs is None or float(cs) * 1.3 >= 6.0
+    if slot == "TB":
+        return length >= TB_MIN_LENGTH
+    if slot.startswith("DT"):
+        return length >= DT_MIN_LENGTH
+    return True
+
+
+async def _osu_search(osu, least: float, most_stars: float) -> list[dict[str, Any]]:
+    if osu is None or not hasattr(osu, "search_beatmapsets"):
+        return []
+    try:
+        query = f"stars>={least:.2f} stars<{most_stars:.2f}"
+        body = await osu.search_beatmapsets(query=query, status="ranked", mode="osu", sort="plays_desc")
+    except Exception:
+        return []
+    if not isinstance(body, dict):
+        return []
+    found = []
+    for beatmapset in body.get("beatmapsets") or []:
+        if not isinstance(beatmapset, dict):
+            continue
+        for beatmap in beatmapset.get("beatmaps") or []:
+            if not isinstance(beatmap, dict) or beatmap.get("mode") not in ("osu", 0) or beatmap.get("convert"):
+                continue
+            entry = mirrors._entry(beatmapset, beatmap)
+            if entry is not None and least <= entry["stars"] < most_stars and entry["status"] in mirrors.STATUSES:
+                found.append(entry)
+    return found
+
 
 def _cells(grid: dict[str, list[int]]) -> list[tuple[float, str, int, float]]:
     from services.duels import desk
@@ -333,8 +374,13 @@ async def hunt(factory, fetch, osu, folder: str, model=None, mode: str = "gaps",
         least, most_stars = least / DT_STARS, most_stars / DT_STARS
     page = rng.randrange(depth)
     found = await mirrors.search(fetch, "ranked", page * amount, amount, least, most_stars)
-    entries = [entry for entry in (found[1] if found else []) if suitable(entry)]
-    rng.shuffle(entries)
+    raw_entries = list(found[1]) if found else await _osu_search(osu, least, most_stars)
+    suitable_entries = [entry for entry in raw_entries if suitable(entry)]
+    preferred = [entry for entry in suitable_entries if fits_slot(entry, slot)]
+    fallback = [entry for entry in suitable_entries if not fits_slot(entry, slot)]
+    rng.shuffle(preferred)
+    rng.shuffle(fallback)
+    entries = preferred + fallback
     counted: dict[str, int] = {}
     years: list[int] = []
     for entry in entries:

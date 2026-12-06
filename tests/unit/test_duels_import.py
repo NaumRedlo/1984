@@ -882,3 +882,35 @@ async def test_a_training_job_fetches_its_batches_maps_first_and_says_so(factory
     second = training.open_job()
     await training.run_job(factory, second)
     assert asked == [] and training.snapshot(second)["fetch_total"] == 0
+
+
+async def test_hunt_prefers_slot_fitting_maps_and_falls_back_to_osu_search(factory, monkeypatch):
+    assert importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 120}, "HD2")
+    assert not importer.fits_slot({"ar": 9.3, "cs": 4.0, "length": 120}, "HD2")
+    assert importer.fits_slot({"ar": 9.0, "cs": 4.7, "length": 120}, "HR2")
+    assert not importer.fits_slot({"ar": 9.0, "cs": 4.0, "length": 120}, "HR2")
+    assert importer.fits_slot({"ar": 9.0, "cs": 4.0, "length": 240}, "TB")
+    assert not importer.fits_slot({"ar": 9.0, "cs": 4.0, "length": 120}, "TB")
+
+    async def no_mirror(*args, **kwargs):
+        return None
+
+    class FakeOsu:
+        async def search_beatmapsets(self, **kwargs):
+            q = kwargs.get("query", "")
+            low = float(q.split("stars>=")[1].split()[0])
+            return {"beatmapsets": [{
+                "id": 900, "creator": "m", "artist": "a", "title": "t", "status": "ranked", "ranked_date": "2024-01-01",
+                "beatmaps": [{"id": 901, "mode": "osu", "convert": False, "difficulty_rating": round(low + 0.1, 2), "status": "ranked",
+                              "version": "v", "total_length": 250, "ar": 8.0, "cs": 5.0}],
+            }]}
+
+    taken = []
+    async def fake_ingest(factory, fetch, osu, entry, folder, model):
+        taken.append(entry["beatmap_id"])
+        return "proposed NM1"
+
+    monkeypatch.setattr(mirrors, "search", no_mirror)
+    monkeypatch.setattr(importer, "ingest", fake_ingest)
+    result = await importer.hunt(factory, None, FakeOsu(), "", mode="gaps", most=1, pause=0, report=lambda _: None)
+    assert result["added"] == 1 and taken == [901]

@@ -149,7 +149,7 @@ def hunt_mode(setting: str, turn: int) -> str:
 async def _hunting(factory, shutdown_event: asyncio.Event, osu) -> None:
     import aiohttp
 
-    from config.settings import DUEL_HUNT_HOURS, DUEL_HUNT_MODE, DUEL_OSU_FOLDER
+    from config.settings import DUEL_HUNT_HOURS, DUEL_HUNT_MODE, DUEL_HUNT_MOST, DUEL_OSU_FOLDER
     from services.duels import balance, importer, mirrors
 
     if DUEL_HUNT_HOURS <= 0 or osu is None:
@@ -169,7 +169,7 @@ async def _hunting(factory, shutdown_event: asyncio.Event, osu) -> None:
                 continue
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120, sock_read=30)) as session:
                 found = await importer.hunt(factory, mirrors.aiohttp_fetch(session), osu, DUEL_OSU_FOLDER, model, hunt_mode(DUEL_HUNT_MODE, turn),
-                                            report=lambda said: logger.info("Kamerton hunt: %s", said))
+                                            most=DUEL_HUNT_MOST, report=lambda said: logger.info("Kamerton hunt: %s", said))
             await balance.note_hunt(factory, found)
             logger.info("Kamerton looked for %s maps: %s", found["slot"], found)
         except Exception as exc:

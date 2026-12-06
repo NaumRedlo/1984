@@ -12,7 +12,7 @@ from utils.timeutils import utcnow
 
 NAME = "kamerton"
 FETCH_PAUSE = 1.0
-NEW_LABELS_LEAST = 50
+NEW_LABELS_LEAST = 25
 EVERY = timedelta(days=1)
 HELD_OUT = 5
 busy = asyncio.Lock()
@@ -57,7 +57,7 @@ async def fetch_batches(factory, report, fetch=None, folder: Optional[str] = Non
         return await load(mirrors.aiohttp_fetch(session))
 
 def _people(found: list[kamerton.Example]) -> int:
-    return sum(1 for example in found if example.verified)
+    return sum(1 for example in found if example.verified or example.feedback_verified)
 
 async def _number(session) -> int:
     names = list((await session.scalars(select(DuelModelVersion.version).where(DuelModelVersion.version.like(f"{NAME}-%")))).all())
@@ -82,9 +82,9 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     if last is not None and (last.report or {}).get("fingerprint") == printed:
         return None
     judged, years = [], {}
-    folds = [(str(year), [example for example in examples if not example.own and not example.decided and example.year == year])
-             for year in sorted({example.year for example in examples if not example.own and not example.decided})]
-    folds.append(("queue", [example for example in examples if example.decided and held_out(example.set_id)]))
+    folds = [(str(year), [example for example in examples if not example.own and not example.decided and not example.feedback_verified and example.year == year])
+             for year in sorted({example.year for example in examples if not example.own and not example.decided and not example.feedback_verified})]
+    folds.append(("queue", [example for example in examples if example.decided and example.slot != kamerton.OTHER and held_out(example.set_id)]))
     checks = []
     for name, held in folds:
         sets = {example.set_id for example in held}
@@ -115,11 +115,18 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
         number = await _number(session)
     version = f"{NAME}-{number}"
     model.version = version
-    corpus = [example for example in examples if not example.decided]
+    corpus = [example for example in examples if not example.decided and not example.feedback_verified]
+    test_summary = kamerton.summary(judged)
     found_report = {"name": NAME, "number": number, "kind": "stacked", "maps": len(examples), "corpus": len(corpus),
-                    "own": sum(1 for example in corpus if example.own), "queue": len(examples) - len(corpus),
-                    "secondary": sum(1 for example in examples if example.secondary), "verified": sum(1 for example in corpus if example.verified),
-                    "test": kamerton.summary(judged), "years": years, "fingerprint": printed}
+                    "own": sum(1 for example in corpus if example.own),
+                    "queue": sum(1 for example in examples if example.decided and example.slot != kamerton.OTHER),
+                    "rejected": sum(1 for example in examples if example.decided and example.slot == kamerton.OTHER),
+                    "feedback_confirmed": sum(1 for example in examples if example.feedback_verified),
+                    "secondary": sum(1 for example in examples if example.secondary),
+                    "verified": sum(1 for example in corpus if example.verified),
+                    "temperature": round(model.slots.temperature, 4),
+                    "trusted": sorted(kamerton.trusted({"test": test_summary})),
+                    "test": test_summary, "years": years, "fingerprint": printed}
     await balance.train(factory, version, model.dump(), found_report, _people(examples), now)
     return version, found_report
 

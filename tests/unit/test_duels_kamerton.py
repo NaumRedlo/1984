@@ -198,3 +198,33 @@ def test_kamerton_is_trusted_only_in_slots_with_enough_right_confident_answers()
                                                "NM3": {"count": 20, "right": 17}, "FM1": {"count": 40, "right": 40}}}}}
     assert kamerton.trusted(report) == frozenset({"NM1"})
     assert kamerton.trusted(None) == frozenset() and kamerton.trusted({"test": {}}) == frozenset()
+
+
+def test_stacked_model_learns_other_class_respects_weights_and_calibrates_temperature():
+    import json
+    from dataclasses import replace
+
+    from services.duels.slot_model import OTHER
+
+    noise = _Noise(42)
+    base = _examples(30)
+    rejected = [
+        kamerton.Example(_features(**{"effective.ar": 6.0, "effective.cs": 2.0, "length_seconds": 30.0}),
+                         {"NFDT": _features(), "NFHR": _features()}, OTHER, 9000 + i, 0, decided=True, verified=True)
+        for i in range(6)
+    ]
+    exemplary = replace(base[0], decided=True, verified=True, tier="exemplary")
+    borderline = replace(base[1], decided=True, verified=True, tier="borderline")
+    fb_ok = replace(base[2], feedback_verified=True)
+    assert exemplary.weight() > borderline.weight() > fb_ok.weight()
+
+    model = kamerton.StackedModel.fit(base + rejected, steps=60)
+    assert OTHER in model.slots.classes
+    assert 0.35 <= model.slots.temperature <= 2.5
+    body = json.loads(json.dumps(model.dump()))
+    assert body["slots"]["temperature"] == pytest.approx(model.slots.temperature)
+    loaded = kamerton.load_model(body)
+    assert loaded.slots.temperature == pytest.approx(model.slots.temperature)
+    # Legacy models without temperature field still load cleanly with default 1.0
+    legacy = {**body, "slots": {k: v for k, v in body["slots"].items() if k != "temperature"}}
+    assert kamerton.load_model(legacy).slots.temperature == pytest.approx(1.0)

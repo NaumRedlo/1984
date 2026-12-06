@@ -161,3 +161,48 @@ async def test_a_model_that_refuses_a_map_takes_back_its_automatic_slot_but_not_
         actions = [row.action for row in (await session.scalars(select(catalog.DuelAssignmentLog).where(catalog.DuelAssignmentLog.beatmap_id == 901)
                                                                 .order_by(catalog.DuelAssignmentLog.id))).all()]
     assert actions[-2:] == ["revoke", "move"]
+
+
+async def test_rejected_maps_and_feedback_confirmed_maps_join_training(factory):
+    from db.models.duel import Duel, DuelFeedback, DuelPool, DuelRound
+    from services.duels import kamerton
+    from services.duels.slot_model import OTHER
+    from tests.unit.test_duels_analysis import _features
+    from utils.timeutils import utcnow
+
+    await _labelled(factory, 20)
+    now = utcnow()
+    async with factory() as session:
+        # Rejected map -> OTHER
+        rej_hash = "r" * 32
+        session.add(DuelMapRevision(beatmap_id=700, beatmapset_id=7000, hash=rej_hash, status="ok", ranked_status="ranked"))
+        session.add(DuelMapAssignment(beatmap_id=700, slot=None, state="REJECTED", revision_hash=rej_hash, admitted=False))
+        session.add(DuelMapAnalysis(revision_hash=rej_hash, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="m",
+                                    stars=5.5, features=_features("aim", 700)))
+        # Auto-assigned map played in 3 completed rounds with positive fit feedback -> feedback_verified
+        fb_hash = "f" * 32
+        session.add(DuelMapRevision(beatmap_id=701, beatmapset_id=7001, hash=fb_hash, status="ok", ranked_status="ranked"))
+        session.add(DuelMapAssignment(beatmap_id=701, slot="NM2", state="AUTO_ASSIGNED", confidence=0.82, margin=0.25,
+                                      revision_hash=fb_hash, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=fb_hash, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="m",
+                                    stars=5.8, features=_features("stream", 701)))
+        for idx in range(3):
+            duel_id = f"duel-fb-{idx}"
+            pool_id = f"pool-fb-{idx}"
+            session.add(Duel(id=duel_id, mode="rated", state="COMPLETED", rules_version="duels-v1", seed="s", created_at=now, updated_at=now))
+            session.add(DuelPool(id=pool_id, duel_id=duel_id, manifest_hash="m", catalog_version="v1", analyzer_version="v3", profile_versions={}))
+            session.add(DuelPoolEntry(pool_id=pool_id, slot="NM2", beatmap_id=701, revision_hash=fb_hash,
+                                      mods=["NF"], metrics_snapshot={"stars": 5.8}, review_state="AUTO_ASSIGNED"))
+            session.add(DuelRound(duel_id=duel_id, ordinal=1, slot="NM2", state="COMPLETED"))
+        session.add(DuelFeedback(duel_id="duel-fb-0", player_id=1, slot="NM2", beatmap_id=701, played=True, fit_label="fits", updated_at=now))
+        session.add(DuelFeedback(duel_id="duel-fb-1", player_id=2, slot="NM2", beatmap_id=701, played=True, fit_label="fits", updated_at=now))
+        await session.commit()
+
+    found = await kamerton.examples(factory)
+    assert any(ex.slot == OTHER and ex.set_id == 7000 for ex in found)
+    assert any(ex.feedback_verified and ex.slot == "NM2" and ex.set_id == 7001 for ex in found)
+    version, report = await training.train(factory, steps=30)
+    assert version == "kamerton-1"
+    assert report["rejected"] == 1
+    assert report["feedback_confirmed"] == 1
+    assert 0.35 <= report["temperature"] <= 2.5

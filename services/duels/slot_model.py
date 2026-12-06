@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Any, Optional, Union
 
+import numpy as np
+
 from services.duels.features import FEATURE_VERSION
 from services.duels.rules import SLOTS, reserved
 
@@ -144,6 +146,57 @@ def targets_of(labels: list[str], classes: tuple[str, ...], also: Optional[list[
         found.append(line)
     return found
 
+def _effective_weights(labels: list[str], sample_weights: Optional[list[float]], class_balance: float) -> list[float]:
+    base = [float(w) for w in sample_weights] if sample_weights is not None else [1.0] * len(labels)
+    if class_balance > 0.0 and labels:
+        counts: dict[str, int] = {}
+        for label in labels:
+            counts[label] = counts.get(label, 0) + 1
+        mean_count = len(labels) / max(1, len(counts))
+        balanced = []
+        for weight, label in zip(base, labels):
+            factor = (mean_count / max(1, counts[label])) ** class_balance
+            ceiling = 1.2 if label == OTHER else 2.2
+            balanced.append(weight * max(0.6, min(ceiling, factor)))
+        base = balanced
+    total = sum(base)
+    if total > 0:
+        scale = len(base) / total
+        base = [w * scale for w in base]
+    return base
+
+
+def calibrate_temperature(logits_list: list[list[float]], targets: list[list[float]],
+                          weights: Optional[list[float]] = None) -> float:
+    if len(logits_list) < 6:
+        return 1.0
+    logits = np.asarray(logits_list, dtype=np.float64)
+    target = np.asarray(targets, dtype=np.float64)
+    sw = np.asarray(weights if weights is not None else [1.0] * len(logits_list), dtype=np.float64)
+    total_w = float(np.sum(sw)) or 1.0
+    reg = 0.05 if len(logits_list) < 24 else 0.01
+
+    def loss(temp: float) -> float:
+        scaled = logits / temp
+        scaled = scaled - np.max(scaled, axis=1, keepdims=True)
+        log_probs = scaled - np.log(np.sum(np.exp(scaled), axis=1, keepdims=True))
+        nll = -float(np.sum(sw[:, None] * target * log_probs)) / total_w
+        return nll + reg * (math.log(temp) ** 2)
+
+    grid = [0.35 + 0.05 * i for i in range(44)]
+    best_t = min(grid, key=loss)
+    lo, hi = max(0.35, best_t - 0.08), min(2.5, best_t + 0.08)
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(18):
+        c = hi - phi * (hi - lo)
+        d = lo + phi * (hi - lo)
+        if loss(c) < loss(d):
+            hi = d
+        else:
+            lo = c
+    return round((lo + hi) / 2.0, 4)
+
+
 @dataclass
 class SlotModel:
     normaliser: Normaliser
@@ -152,51 +205,63 @@ class SlotModel:
     version: str = MODEL_VERSION
     classes: tuple[str, ...] = CLASSES
     paths: tuple[str, ...] = PATHS
+    temperature: float = 1.0
 
     @classmethod
     def fit(cls, rows: list[list[float]], labels: list[str], strength: float = 0.01, steps: int = 400, rate: float = 0.5,
             paths: tuple[str, ...] = PATHS, also: Optional[list[Optional[str]]] = None, share: Union[float, list[float]] = 0.0,
-            progress=None) -> "SlotModel":
+            progress=None, sample_weights: Optional[list[float]] = None, class_balance: float = 0.0,
+            temperature: float = 1.0) -> "SlotModel":
         seconds = also or [None] * len(labels)
         parts = share if isinstance(share, list) else [share] * len(labels)
-        classes = SLOTS + tuple(sorted({label for label in list(labels) + list(seconds) if label and reserved(label)}))
-        kept = [(row, label, second, part) for row, label, second, part in zip(rows, labels, seconds, parts) if label in classes]
-        rows, labels, seconds = [row for row, _, _, _ in kept], [label for _, label, _, _ in kept], [second for _, _, second, _ in kept]
-        share = [part for _, _, _, part in kept]
+        weights_in = sample_weights if sample_weights is not None else [1.0] * len(labels)
+        has_other = OTHER in labels or any(second == OTHER for second in seconds)
+        classes = SLOTS + tuple(sorted({label for label in list(labels) + list(seconds) if label and reserved(label)})) + ((OTHER,) if has_other else ())
+        kept = [(row, label, second, part, weight) for row, label, second, part, weight in zip(rows, labels, seconds, parts, weights_in) if label in classes]
+        rows = [item[0] for item in kept]
+        labels = [item[1] for item in kept]
+        seconds = [item[2] for item in kept]
+        share = [item[3] for item in kept]
+        eff_weights = _effective_weights(labels, [item[4] for item in kept], class_balance)
         normaliser = Normaliser.fit(rows)
         data = [normaliser.apply(row) for row in rows]
         targets = targets_of(labels, classes, seconds, share)
         width = len(paths)
-        weights = [[0.0] * width for _ in classes]
-        bias = [0.0] * len(classes)
-        count = max(1, len(data))
+        num_classes = len(classes)
+        if not data:
+            return cls(normaliser, [[0.0] * width for _ in classes], [0.0] * num_classes, MODEL_VERSION, classes, paths, temperature)
+        X = np.asarray(data, dtype=np.float64)
+        Y = np.asarray(targets, dtype=np.float64)
+        sw = np.asarray(eff_weights, dtype=np.float64)[:, None]
+        total_w = float(np.sum(sw)) or 1.0
+        W = np.zeros((num_classes, width), dtype=np.float64)
+        b = np.zeros(num_classes, dtype=np.float64)
+        tick = max(1, steps // 100)
         for step in range(steps):
-            grad_w = [[0.0] * width for _ in classes]
-            grad_b = [0.0] * len(classes)
-            for row, target in zip(data, targets):
-                probabilities = _softmax([b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(weights, bias)])
-                for k, probability in enumerate(probabilities):
-                    error = probability - target[k]
-                    grad_b[k] += error
-                    line = grad_w[k]
-                    for j, x in enumerate(row):
-                        line[j] += error * x
-            for k in range(len(classes)):
-                bias[k] -= rate * grad_b[k] / count
-                for j in range(width):
-                    weights[k][j] -= rate * (grad_w[k][j] / count + strength * weights[k][j])
-            if progress is not None and ((step + 1) % max(1, steps // 100) == 0 or step + 1 == steps):
+            logits = X @ W.T + b
+            logits -= np.max(logits, axis=1, keepdims=True)
+            exp = np.exp(logits)
+            probs = exp / np.sum(exp, axis=1, keepdims=True)
+            err = (probs - Y) * sw
+            b -= rate * (np.sum(err, axis=0) / total_w)
+            W -= rate * ((err.T @ X) / total_w + strength * W)
+            if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
                 progress(step + 1)
-        return cls(normaliser, weights, bias, MODEL_VERSION, classes, paths)
+        return cls(normaliser, W.tolist(), b.tolist(), MODEL_VERSION, classes, paths, temperature)
+
+    def raw_scores(self, raw: list[float]) -> tuple[list[float], list[float]]:
+        row = self.normaliser.apply(raw)
+        scores = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)]
+        return row, scores
 
     def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
         raw = seen_vector(features, views, self.paths)
-        row = self.normaliser.apply(raw)
-        scores = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)]
+        row, scores = self.raw_scores(raw)
         classes = self.classes
+        temp = self.temperature if self.temperature > 0 else 1.0
         allowed = [name != "HD2" or base_ar <= HD2_MOST_AR for name in classes]
         allowed = [ok and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for ok, name in zip(allowed, classes)]
-        kept = [score if ok else -math.inf for score, ok in zip(scores, allowed)]
+        kept = [score / temp if ok else -math.inf for score, ok in zip(scores, allowed)]
         probabilities = _softmax(kept)
         ranked = sorted(range(len(classes)), key=lambda k: -probabilities[k])
         best = ranked[0]
@@ -210,7 +275,7 @@ class SlotModel:
     def dump(self) -> dict[str, Any]:
         return {"version": self.version, "features": FEATURE_VERSION, "paths": list(self.paths), "classes": list(self.classes), "weights": self.weights, "bias": self.bias,
                 "centre": self.normaliser.centre, "spread": self.normaliser.spread, "low": self.normaliser.low,
-                "high": self.normaliser.high}
+                "high": self.normaliser.high, "temperature": self.temperature}
 
     @classmethod
     def load(cls, body: dict[str, Any], allowed: tuple[tuple[str, ...], ...] = (PATHS, SEEN)) -> "SlotModel":
@@ -222,8 +287,11 @@ class SlotModel:
         if classes[:len(SLOTS)] != SLOTS or not all(reserved(name) for name in extra) \
                 or len(body.get("weights") or ()) != len(classes) or len(body.get("bias") or ()) != len(classes):
             raise ValueError("model was built for other classes")
+        raw_temp = body.get("temperature", 1.0)
+        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)) or not math.isfinite(raw_temp) or not 0.1 <= float(raw_temp) <= 10.0:
+            raise ValueError("temperature does not fit the model")
         return cls(checked_normaliser(body, len(paths)), _matrix(body["weights"], len(classes), len(paths), "weights"),
-                   _numbers(body["bias"], len(classes), "bias"), body.get("version", MODEL_VERSION), classes, paths)
+                   _numbers(body["bias"], len(classes), "bias"), body.get("version", MODEL_VERSION), classes, paths, float(raw_temp))
 
 def levels_of(paths: tuple[str, ...], row: list[float], reasons: list[tuple[str, float]]) -> dict[str, float]:
     at = {path: j for j, path in enumerate(paths)}

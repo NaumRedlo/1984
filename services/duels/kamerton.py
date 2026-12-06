@@ -3,11 +3,13 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+import numpy as np
+
 from services.duels import catalog
 from services.duels.features import FEATURE_VERSION
 from services.duels.rules import SLOTS
 from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel, _get, _matrix,
-                                       _numbers, _softmax, checked_normaliser, levels_of, report, seen_vector, vector)
+                                       _numbers, _softmax, calibrate_temperature, checked_normaliser, levels_of, report, seen_vector, targets_of, vector)
 
 SKILLS = ("aim", "stream", "alt", "speed", "burst", "tech", "reading", "gimmick", "precision", "mix")
 MODS = ("NM", "HD", "HR", "DT", "FM")
@@ -44,6 +46,10 @@ SECONDARY_SHARE = 0.25
 BORDERLINE_SHARE = 0.4
 TRUSTED_PRECISION = 0.90
 TRUSTED_LEAST = 10
+CLASS_BALANCE = 0.35
+FEEDBACK_MIN_PLAYED = 3
+FEEDBACK_MIN_VOTES = 2
+FEEDBACK_MAX_BAD = 0.25
 VERSION = "kamerton-skills-v1"
 
 def _sigmoid(value: float) -> float:
@@ -71,43 +77,46 @@ def skill_target(slot: str, secondary: Optional[str] = None, reasons: tuple[str,
             target[skill] = target.get(skill, 0.0) + REASON_SHARE * part / len(named)
     return target
 
-def fit_softmax(rows: list[list[float]], targets: list[list[float]], strength: float, steps: int, rate: float, progress=None) -> tuple[list[list[float]], list[float]]:
-    width, classes, count = len(rows[0]), len(targets[0]), max(1, len(rows))
-    weights = [[0.0] * width for _ in range(classes)]
-    bias = [0.0] * classes
+def fit_softmax(rows: list[list[float]], targets: list[list[float]], strength: float, steps: int, rate: float,
+                progress=None, sample_weights: Optional[list[float]] = None) -> tuple[list[list[float]], list[float]]:
+    if not rows:
+        return [], []
+    width, classes = len(rows[0]), len(targets[0])
+    X = np.asarray(rows, dtype=np.float64)
+    Y = np.asarray(targets, dtype=np.float64)
+    sw = np.asarray(sample_weights if sample_weights is not None else [1.0] * len(rows), dtype=np.float64)[:, None]
+    total_w = float(np.sum(sw)) or 1.0
+    W = np.zeros((classes, width), dtype=np.float64)
+    b = np.zeros(classes, dtype=np.float64)
+    tick = max(1, steps // 100)
     for step in range(steps):
-        grad_w = [[0.0] * width for _ in range(classes)]
-        grad_b = [0.0] * classes
-        for row, target in zip(rows, targets):
-            probabilities = _softmax([b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(weights, bias)])
-            for k in range(classes):
-                error = probabilities[k] - target[k]
-                grad_b[k] += error
-                line = grad_w[k]
-                for j, x in enumerate(row):
-                    line[j] += error * x
-        for k in range(classes):
-            bias[k] -= rate * grad_b[k] / count
-            for j in range(width):
-                weights[k][j] -= rate * (grad_w[k][j] / count + strength * weights[k][j])
-        if progress is not None and ((step + 1) % max(1, steps // 100) == 0 or step + 1 == steps):
+        logits = X @ W.T + b
+        logits -= np.max(logits, axis=1, keepdims=True)
+        exp = np.exp(logits)
+        probs = exp / np.sum(exp, axis=1, keepdims=True)
+        err = (probs - Y) * sw
+        b -= rate * (np.sum(err, axis=0) / total_w)
+        W -= rate * ((err.T @ X) / total_w + strength * W)
+        if progress is not None and ((step + 1) % tick == 0 or step + 1 == steps):
             progress(step + 1)
-    return weights, bias
+    return W.tolist(), b.tolist()
 
 def fit_binary(rows: list[list[float]], labels: list[float], weights_of: list[float], strength: float, steps: int, rate: float) -> tuple[list[float], float]:
-    width, total = len(rows[0]), max(1e-9, sum(weights_of))
-    weights, bias = [0.0] * width, 0.0
+    if not rows:
+        return [], 0.0
+    X = np.asarray(rows, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.float64)
+    sw = np.asarray(weights_of, dtype=np.float64)
+    total = max(1e-9, float(np.sum(sw)))
+    W = np.zeros(X.shape[1], dtype=np.float64)
+    b = 0.0
     for _ in range(steps):
-        grad_w, grad_b = [0.0] * width, 0.0
-        for row, label, weight in zip(rows, labels, weights_of):
-            error = weight * (_sigmoid(bias + sum(w * x for w, x in zip(weights, row))) - label)
-            grad_b += error
-            for j, x in enumerate(row):
-                grad_w[j] += error * x
-        bias -= rate * grad_b / total
-        for j in range(width):
-            weights[j] -= rate * (grad_w[j] / total + strength * weights[j])
-    return weights, bias
+        z = np.clip(X @ W + b, -30.0, 30.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        err = sw * (p - y)
+        b -= rate * float(np.sum(err)) / total
+        W -= rate * ((err @ X) / total + strength * W)
+    return W.tolist(), float(b)
 
 @dataclass
 class Example:
@@ -122,10 +131,24 @@ class Example:
     verified: bool = False
     tier: Optional[str] = None
     reasons: tuple[str, ...] = ()
+    feedback_verified: bool = False
 
     @property
     def share(self) -> float:
         return BORDERLINE_SHARE if self.tier == catalog.BORDERLINE else SECONDARY_SHARE
+
+    def weight(self) -> float:
+        if self.slot == OTHER:
+            return 0.9
+        if self.decided:
+            if self.tier == catalog.EXEMPLARY:
+                return 1.4
+            if self.tier == catalog.BORDERLINE:
+                return 0.85
+            return 1.15
+        if self.feedback_verified:
+            return 0.55
+        return 1.0 if self.verified else 0.75
 
     def skills(self) -> dict[str, float]:
         return skill_target(self.slot, self.secondary, self.reasons, self.share)
@@ -215,10 +238,12 @@ class SkillLayer:
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float, steps: int, rate: float, progress=None) -> "SkillLayer":
-        norm = Normaliser.fit([vector(example.plain) for example in examples])
-        rows = [cls.row_of(norm, example.plain) for example in examples]
-        targets = [[example.skills().get(skill, 0.0) for skill in SKILLS] for example in examples]
-        return cls(norm, *fit_softmax(rows, targets, strength, steps, rate, progress))
+        skill_examples = [example for example in examples if example.slot in PARTS]
+        norm = Normaliser.fit([vector(example.plain) for example in skill_examples])
+        rows = [cls.row_of(norm, example.plain) for example in skill_examples]
+        targets = [[example.skills().get(skill, 0.0) for skill in SKILLS] for example in skill_examples]
+        weights = [example.weight() for example in skill_examples]
+        return cls(norm, *fit_softmax(rows, targets, strength, steps, rate, progress, sample_weights=weights))
 
     @staticmethod
     def row_of(norm: Normaliser, plain: dict[str, Any]) -> list[float]:
@@ -243,7 +268,7 @@ class StackedModel:
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float = 0.01, steps: int = 300, rate: float = 0.5, progress=None) -> "StackedModel":
-        known = [example for example in examples if example.slot in PARTS]
+        known = [example for example in examples if example.slot in PARTS or example.slot == OTHER]
         outside: dict[int, list[float]] = {}
         sets = sorted({example.set_id for example in known})
         def reporter(part):
@@ -251,22 +276,54 @@ class StackedModel:
 
         for fold in range(STACK_FOLDS):
             held = {set_id for at, set_id in enumerate(sets) if at % STACK_FOLDS == fold}
-            layer = SkillLayer.fit([example for example in known if example.set_id not in held], strength, steps, rate, reporter(fold))
+            train_fold = [example for example in known if example.set_id not in held]
+            layer = SkillLayer.fit(train_fold, strength, steps, rate, reporter(fold))
             for at, example in enumerate(known):
                 if example.set_id in held:
                     outside[at] = layer.both(example.plain, example.views)
         rows = [seen_vector(example.plain, example.views) + outside[at] for at, example in enumerate(known)]
-        slots = SlotModel.fit(rows, [example.slot for example in known], strength, steps, rate, paths=SEEN + SKILL_PATHS,
-                              also=[example.secondary for example in known], share=[example.share for example in known], progress=reporter(STACK_FOLDS))
+        labels = [example.slot for example in known]
+        also = [example.secondary for example in known]
+        shares = [example.share for example in known]
+        sample_weights = [example.weight() for example in known]
+        slots = SlotModel.fit(rows, labels, strength, steps, rate, paths=SEEN + SKILL_PATHS,
+                              also=also, share=shares, progress=reporter(STACK_FOLDS),
+                              sample_weights=sample_weights, class_balance=CLASS_BALANCE)
+        oof_logits, oof_targets, oof_weights = [], [], []
+        if len(sets) >= STACK_FOLDS and len(known) >= 12:
+            full_targets = targets_of(labels, slots.classes, also, shares)
+            cal_steps = max(40, steps // 2)
+            for fold in range(STACK_FOLDS):
+                held = {set_id for at, set_id in enumerate(sets) if at % STACK_FOLDS == fold}
+                tr_idx = [at for at, ex in enumerate(known) if ex.set_id not in held]
+                va_idx = [at for at, ex in enumerate(known) if ex.set_id in held]
+                if not tr_idx or not va_idx or len({labels[i] for i in tr_idx}) < 2:
+                    continue
+                fold_model = SlotModel.fit(
+                    [rows[i] for i in tr_idx], [labels[i] for i in tr_idx], strength, cal_steps, rate,
+                    paths=SEEN + SKILL_PATHS, also=[also[i] for i in tr_idx], share=[shares[i] for i in tr_idx],
+                    sample_weights=[sample_weights[i] for i in tr_idx], class_balance=CLASS_BALANCE,
+                )
+                class_index = {name: idx for idx, name in enumerate(fold_model.classes)}
+                for i in va_idx:
+                    if labels[i] not in class_index:
+                        continue
+                    _, scores = fold_model.raw_scores(rows[i])
+                    aligned = [scores[class_index[c]] if c in class_index else -10.0 for c in slots.classes]
+                    oof_logits.append(aligned)
+                    oof_targets.append(full_targets[i])
+                    oof_weights.append(sample_weights[i])
+            if oof_logits:
+                slots.temperature = calibrate_temperature(oof_logits, oof_targets, oof_weights)
         return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots)
 
     def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
         raw = seen_vector(features, views) + self.layer.both(features, views or {})
         model = self.slots
-        row = model.normaliser.apply(raw)
-        scores = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(model.weights, model.bias)]
+        row, scores = model.raw_scores(raw)
+        temp = model.temperature if model.temperature > 0 else 1.0
         allowed = [(name != "HD2" or base_ar <= HD2_MOST_AR) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
-        probabilities = _softmax([score if ok else -math.inf for score, ok in zip(scores, allowed)])
+        probabilities = _softmax([score / temp if ok else -math.inf for score, ok in zip(scores, allowed)])
         ranked = sorted(range(len(model.classes)), key=lambda k: -probabilities[k])
         best = ranked[0]
         second = next((k for k in ranked[1:] if model.classes[k] != OTHER), None)
@@ -467,9 +524,15 @@ async def decision_examples(factory) -> list[Example]:
             select(DuelMapAssignment, DuelMapRevision)
             .join(DuelMapRevision, (DuelMapRevision.beatmap_id == DuelMapAssignment.beatmap_id)
                   & (DuelMapRevision.hash == DuelMapAssignment.revision_hash))
-            .where(DuelMapAssignment.state == catalog.HUMAN_APPROVED, DuelMapAssignment.slot.is_not(None)))).all()
+            .where(DuelMapAssignment.state.in_((catalog.HUMAN_APPROVED, catalog.REJECTED))))).all()
         found = []
         for assignment, revision in rows:
+            if assignment.state == catalog.REJECTED:
+                plain, views = await importer.seen_of(session, revision.hash)
+                if plain:
+                    found.append(Example(plain, views, OTHER, int(revision.beatmapset_id or assignment.beatmap_id), 0, False,
+                                         None, True, True))
+                continue
             if assignment.slot not in PARTS:
                 continue
             plain, views = await importer.seen_of(session, revision.hash)
@@ -479,12 +542,72 @@ async def decision_examples(factory) -> list[Example]:
                                      tuple(reason for reason in assignment.reasons or () if reason in REASON_SKILLS)))
     return found
 
+async def feedback_examples(factory) -> list[Example]:
+    from sqlalchemy import func, select
+
+    from db.models.duel import DuelBalanceReview, DuelFeedback, DuelPool, DuelPoolEntry, DuelRound
+    from db.models.duel_catalog import DuelMapAssignment, DuelMapRevision
+    from services.duels import balance, importer
+    from utils.timeutils import utcnow
+
+    now = utcnow()
+    async with factory() as session:
+        auto_rows = (await session.execute(
+            select(DuelMapAssignment, DuelMapRevision)
+            .join(DuelMapRevision, (DuelMapRevision.beatmap_id == DuelMapAssignment.beatmap_id)
+                  & (DuelMapRevision.hash == DuelMapAssignment.revision_hash))
+            .where(DuelMapAssignment.state == catalog.AUTO_ASSIGNED, DuelMapAssignment.admitted.is_(True),
+                   DuelMapAssignment.slot.is_not(None)))).all()
+        if not auto_rows:
+            return []
+        ids = [int(assignment.beatmap_id) for assignment, _ in auto_rows if assignment.slot in PARTS]
+        if not ids:
+            return []
+        open_reviews = set((await session.scalars(
+            select(DuelBalanceReview.beatmap_id).where(DuelBalanceReview.beatmap_id.in_(ids), DuelBalanceReview.decision.is_(None))
+        )).all())
+        played_rows = (await session.execute(
+            select(DuelPoolEntry.beatmap_id, func.count(DuelRound.id))
+            .join(DuelPool, DuelPool.id == DuelPoolEntry.pool_id)
+            .join(DuelRound, (DuelRound.duel_id == DuelPool.duel_id) & (DuelRound.slot == DuelPoolEntry.slot))
+            .where(DuelPoolEntry.beatmap_id.in_(ids), DuelRound.state == "COMPLETED")
+            .group_by(DuelPoolEntry.beatmap_id)
+        )).all()
+        played_by_map = {int(bid): int(count) for bid, count in played_rows}
+        fb_rows = (await session.scalars(
+            select(DuelFeedback).where(DuelFeedback.beatmap_id.in_(ids), DuelFeedback.fit_label.is_not(None))
+            .order_by(DuelFeedback.updated_at)
+        )).all()
+        fb_by_map: dict[int, list[DuelFeedback]] = {}
+        for row in fb_rows:
+            fb_by_map.setdefault(int(row.beatmap_id), []).append(row)
+        found = []
+        for assignment, revision in auto_rows:
+            bid = int(assignment.beatmap_id)
+            if assignment.slot not in PARTS or bid in open_reviews or catalog.barred(revision) or catalog.doubted(revision):
+                continue
+            if played_by_map.get(bid, 0) < FEEDBACK_MIN_PLAYED:
+                continue
+            votes = fb_by_map.get(bid, [])
+            opinion = balance.weighed(votes, now)
+            voices = opinion["voices"]
+            if voices < FEEDBACK_MIN_VOTES or opinion["played"] < FEEDBACK_MIN_VOTES or (opinion["negatives"] / voices) > FEEDBACK_MAX_BAD:
+                continue
+            plain, views = await importer.seen_of(session, revision.hash)
+            if plain:
+                found.append(Example(plain, views, assignment.slot, int(revision.beatmapset_id or bid), 0, False,
+                                     catalog.secondary_of(assignment), False, False, None, (), feedback_verified=True))
+    return found
+
 async def examples(factory) -> list[Example]:
-    return await corpus_examples(factory) + await decision_examples(factory)
+    base = await corpus_examples(factory) + await decision_examples(factory)
+    known_sets = {(ex.set_id, ex.slot) for ex in base}
+    extra = [ex for ex in await feedback_examples(factory) if (ex.set_id, ex.slot) not in known_sets]
+    return base + extra
 
 def fingerprint(found: list[Example]) -> str:
     made = hashlib.sha256()
-    lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}:{example.slot}:{example.secondary or ''}:"
+    lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)
     for line in lines:
