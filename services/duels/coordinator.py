@@ -152,8 +152,15 @@ class Coordinator:
         if duel is None or duel.state not in (states.ACCEPTED, states.GENERATING_POOL):
             return
         first, second = await self.profiles(self.factory, people)
-        unseen = [found for found in await discovery.candidates(self.factory, self.osu, generator.targets(first, second), duel.seed)
-                  if found.slot in trusted]
+        aims = generator.targets(first, second)
+        trusted_aims = {slot: target for slot, target in aims.items() if slot in trusted}
+        unseen = []
+        if trusted_aims:
+            try:
+                unseen = [found for found in await discovery.candidates(self.factory, self.osu, trusted_aims, duel.seed)
+                          if found.slot in trusted]
+            except Exception as exc:
+                logger.warning("duel discovery failed for %s; falling back to catalogue: %s", duel_id, exc)
         pool = None
         for count in range(min(FOUND_IN_POOL, len({found.slot for found in unseen})), 0, -1):
             pool = generator.generate(candidates + unseen, first, second, duel.seed, generated_count=count)

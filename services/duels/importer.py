@@ -54,18 +54,27 @@ async def _analysed(session, digest: str) -> set[str]:
     return set((await session.scalars(select(DuelMapAnalysis.mods).where(DuelMapAnalysis.revision_hash == digest,
                                                                         DuelMapAnalysis.feature_version == FEATURE_VERSION))).all())
 
-async def _stars(osu, beatmap_id: int, mods: str, nominal: float) -> Optional[float]:
+async def _stars(osu, beatmap_id: int, mods: str, nominal: float, checksum: Optional[str] = None) -> Optional[float]:
     wanted = bits(mods) & ~MOD_BITS["NF"]
     if not wanted:
         return nominal
     if osu is not None:
+        from utils.osu import assay_service
+
+        if assay_service.enabled():
+            clean = "".join(mods[i:i + 2] for i in range(0, len(mods), 2) if mods[i:i + 2] in ("HD", "HR", "DT"))
+            if clean:
+                served = await assay_service.beatmap(beatmap_id, mods=clean, checksum=checksum)
+                if served and served.get("star_rating") is not None:
+                    return float(served["star_rating"])
         try:
             found = await osu.get_beatmap_attributes(beatmap_id, wanted)
             value = (found or {}).get("star_rating")
             if value is not None:
                 return float(value)
-        except Exception:
-            pass
+        except Exception as exc:
+            from utils.logger import get_logger
+            get_logger("duels.importer").warning("star rating lookup failed for beatmap %s (%s): %s", beatmap_id, mods, exc)
     if nominal and nominal > 0:
         if wanted & MOD_BITS["DT"]:
             return round(float(nominal) * DT_STARS, 3)
@@ -98,7 +107,7 @@ async def ingest(factory, fetch, osu, entry: dict[str, Any], folder: str, model=
     analyses = {}
     for mods in ANALYSED:
         features = await asyncio.to_thread(analyse, beatmap, mods)
-        analyses[mods] = (features, await _stars(osu, entry["beatmap_id"], mods, entry["stars"]))
+        analyses[mods] = (features, await _stars(osu, entry["beatmap_id"], mods, entry["stars"], checksum=digest))
     prediction = None
     described = await tags.description_of(osu, entry["beatmapset_id"])
     if model is not None:

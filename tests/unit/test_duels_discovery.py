@@ -13,7 +13,7 @@ from tests.unit.test_duels_import import Osu, _map, factory
 class Model:
     version = "fixture-model"
 
-    def predict(self, features, base_ar, hr_cs, views):
+    def predict(self, features, base_ar, hr_cs, views, **kwargs):
         assert "NFDT" in views and "NFHR" in views
         return SimpleNamespace(slot="DT1", probability=0.91, margin=0.4)
 
@@ -65,7 +65,7 @@ async def test_discovered_maps_use_modded_stars_without_catalogue_admission(fact
 @pytest.mark.parametrize("slot,probability,margin", [(None, 0.99, 0.9), ("DT1", 0.7, 0.4), ("DT1", 0.9, 0.1), ("FM3", 0.99, 0.9)])
 def test_unseen_maps_require_confident_in_distribution_predictions(slot, probability, margin):
     class Refusing(Model):
-        def predict(self, *args):
+        def predict(self, *args, **kwargs):
             return SimpleNamespace(slot=slot, probability=probability, margin=margin)
     revision = SimpleNamespace(status="ok", ranked_status="ranked")
     analysis = SimpleNamespace(features={"effective": {"ar": 9, "cs": 5.2}}, stars=6.5)
@@ -78,7 +78,7 @@ def test_an_unseen_map_goes_unreviewed_only_with_a_name_that_raises_no_doubt(tit
     class Sure(Model):
         version = "slots-test"
 
-        def predict(self, *args):
+        def predict(self, *args, **kwargs):
             return SimpleNamespace(slot="DT1", probability=0.95, margin=0.9)
     revision = SimpleNamespace(status="ok", ranked_status="ranked", title=title, version=version, tags={"raw": raw}, beatmap_id=7, beatmapset_id=70, mapper="Meg", hash="a" * 32)
     analysis = SimpleNamespace(features={"effective": {"ar": 9, "cs": 5.2}}, stars=6.5)

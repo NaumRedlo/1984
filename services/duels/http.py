@@ -594,7 +594,7 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
                 return await importer.ingest_one(factory_of(), mirrors.aiohttp_fetch(session), osu_of(), beatmap_id, DUEL_OSU_FOLDER, model)
 
         try:
-            added = await balance.add_map(factory_of(), player, beatmap, slot, said["reason"], owners, bring)
+            added = await balance.add_map(factory_of(), player, beatmap, slot, said["reason"], owners, bring, osu=osu_of())
         except catalog.CatalogRefusal as refusal:
             return web.json_response({"error": refusal.code}, status={"MAP_NOT_FOUND": 404, "SERVICE_RECOVERING": 503}.get(refusal.code, 409))
         return {**added, "task": await desk.inspect_map(factory_of(), player, beatmap, owners)}

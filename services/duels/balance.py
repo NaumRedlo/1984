@@ -158,7 +158,7 @@ async def review_map(factory, actor: int, beatmap_id: int, decision: str, reason
             _audit(session, actor, role, f"map_{decision.lower()}", str(beatmap_id), reason, before=before, after=after, now=now)
             return after
 
-async def _within_stars(session, held, slot: Optional[str], entry: Optional[dict[str, Any]] = None) -> bool:
+async def _within_stars(session, held, slot: Optional[str], entry: Optional[dict[str, Any]] = None, osu=None) -> bool:
     from db.models.duel_catalog import DuelMapAnalysis
     from services.duels import importer
     from services.duels.features import FEATURE_VERSION
@@ -172,6 +172,7 @@ async def _within_stars(session, held, slot: Optional[str], entry: Optional[dict
     if not rows:
         rows = (await session.execute(select(DuelMapAnalysis.mods, DuelMapAnalysis.stars).where(
             DuelMapAnalysis.revision_hash == held.revision_hash))).all()
+    primary = None
     if slot in SLOT_MODS:
         primary = "".join(SLOT_MODS[slot])
         wanted = {primary, "NF"} if primary == "NFHD" else {primary}
@@ -183,6 +184,16 @@ async def _within_stars(session, held, slot: Optional[str], entry: Optional[dict
     if any(in_catalogue(stars) for mods, stars in rows if mods in wanted):
         return True
     nominal = (entry or {}).get("stars")
+    if osu is not None and primary and primary != "NF":
+        fresh = await importer._stars(osu, held.beatmap_id, primary, float(nominal or 0.0), checksum=held.revision_hash)
+        if fresh is not None:
+            existing = await session.scalar(select(DuelMapAnalysis).where(
+                DuelMapAnalysis.revision_hash == held.revision_hash, DuelMapAnalysis.mods == primary,
+                DuelMapAnalysis.feature_version == FEATURE_VERSION))
+            if existing is not None:
+                existing.stars = fresh
+            if in_catalogue(fresh):
+                return True
     if nominal is not None and not any(stars is not None for mods, stars in rows if mods in wanted):
         est = float(nominal)
         if slot and slot.startswith("DT"):
@@ -196,7 +207,7 @@ NOT_ADDED = {"not_found": "MAP_NOT_FOUND", "not_standard": "NOT_STANDARD", "leng
              "parse_failed": "PARSE_FAILED", "recovering": "SERVICE_RECOVERING"}
 
 async def add_map(factory, actor: int, beatmap_id: int, slot: Optional[str], reason: str, owners: tuple[int, ...], bring,
-                  now: Optional[datetime] = None) -> dict[str, Any]:
+                  now: Optional[datetime] = None, osu=None) -> dict[str, Any]:
     from db.models.duel_catalog import DuelMapAssignment
     from services.duels.rules import SLOTS, reserved
 
@@ -214,7 +225,7 @@ async def add_map(factory, actor: int, beatmap_id: int, slot: Optional[str], rea
             held = await session.get(DuelMapAssignment, beatmap_id)
             if held is not None and held.state == catalog.REJECTED:
                 raise catalog.CatalogRefusal("REJECTED_STAYS")
-            if not await _within_stars(session, held, slot, entry):
+            if not await _within_stars(session, held, slot, entry, osu=osu):
                 raise catalog.CatalogRefusal("STARS_RANGE")
             _audit(session, actor, role, "map_add", str(beatmap_id), reason, after={"slot": slot, "outcome": outcome, "status": status}, now=now)
             decision = "APPROVE" if held is None or held.slot in (None, slot) else "MOVE"

@@ -362,3 +362,33 @@ async def test_corpus_cache_scope_own_reuses_known_maps_and_warms_missing(factor
     asked.clear()
     assert await importer.warm_batches(factory, fetch, str(tmp_path), osu=FakeOsu(), pause=0, report=lambda _: None) == {}
     assert asked == []
+
+
+async def test_add_map_refreshes_stale_hr_stars_and_accepts_precision_map_in_5_to_5_5(factory):
+    from db.models.duel_catalog import DuelMapAnalysis, DuelMapAssignment, DuelMapRevision
+    from services.duels import balance
+
+    digest = "e" * 32
+    async with factory() as session:
+        session.add(DuelRole(player_id=1, role=balance.BALANCE_REVIEWER, granted_by=1))
+        session.add(DuelMapRevision(beatmap_id=7100, beatmapset_id=71000, hash=digest, status="ok", ranked_status="ranked"))
+        session.add(DuelMapAssignment(beatmap_id=7100, slot=None, state="UNASSIGNED", revision_hash=digest, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=digest, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="m", stars=4.30, features={}))
+        # Stale fallback estimate (4.30 * 1.08 = 4.644) stored earlier when attributes lookup failed
+        session.add(DuelMapAnalysis(revision_hash=digest, mods="NFHR", engine_version="t", feature_version=FEATURE_VERSION, model_version="m", stars=4.644, features={}))
+        await session.commit()
+
+    class FakeOsu:
+        async def get_beatmap_attributes(self, bid, mods):
+            return {"star_rating": 5.38} if bid == 7100 and mods == 16 else None
+
+    async def bring(bid: int):
+        return "known", {"beatmap_id": bid, "status": "ranked", "stars": 4.30}
+
+    added = await balance.add_map(factory, 1, 7100, "HR2", "precision HR", (1,), bring, osu=FakeOsu())
+    assert added["outcome"] == "known"
+    async with factory() as session:
+        hr_row = await session.scalar(select(DuelMapAnalysis).where(DuelMapAnalysis.revision_hash == digest, DuelMapAnalysis.mods == "NFHR"))
+        held = await session.get(DuelMapAssignment, 7100)
+    assert hr_row.stars == pytest.approx(5.38)
+    assert held.slot == "HR2" and held.state == "HUMAN_APPROVED"

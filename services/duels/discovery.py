@@ -14,9 +14,10 @@ from utils.logger import get_logger
 from utils.timeutils import utcnow
 
 logger = get_logger("duels.discovery")
-SEARCH_SECONDS = 35
-MAPS_MOST = 24
+SEARCH_SECONDS = 12
+MAPS_MOST = 8
 CACHE_MOST = 512
+CACHED_ENOUGH = 3
 
 async def excluded(session) -> set[int]:
     assigned = await session.scalars(select(DuelMapAssignment.beatmap_id))
@@ -95,9 +96,13 @@ async def inspect(factory, fetch, osu, folder, entry, model) -> Optional[Candida
     async with factory() as session:
         if entry["beatmap_id"] in await excluded(session):
             return None
-        session.add(revision)
-        session.add_all(analyses.values())
-        await session.commit()
+        try:
+            session.add(revision)
+            session.add_all(analyses.values())
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            return None
     return candidate
 
 
@@ -105,6 +110,8 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
     import aiohttp
     from config.settings import DUEL_OSU_FOLDER
 
+    if not aims:
+        return []
     model = await balance.working_model(factory)
     if model is None:
         logger.warning("cannot generate unseen duel maps: no published compatible model")
@@ -112,9 +119,15 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
     async with factory() as session:
         blocked = await excluded(session)
     found = await cached(factory, model, blocked)
+    missing = {
+        slot: target for slot, target in aims.items()
+        if sum(1 for c in found if c.slot == slot and abs(c.stars - target) <= generator.WIDE_CORRIDOR) < CACHED_ENOUGH
+    }
+    if not missing:
+        return found
     rng = random.Random(seed)
     ranges = []
-    for slot, target in aims.items():
+    for slot, target in missing.items():
         factor = importer.DT_STARS if slot.startswith("DT") else 1.0
         band = (round(max(0, target - generator.WIDE_CORRIDOR) / factor, 2),
                 round((target + generator.WIDE_CORRIDOR) / factor, 2))
