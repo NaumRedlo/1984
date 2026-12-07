@@ -412,3 +412,60 @@ async def test_a_cell_lists_the_maps_that_hold_its_slot_as_their_extra_one(facto
     assert [(m["beatmap_id"], m["main_slot"]) for m in cell] == [(1, "NM1")]
     own = await desk.coverage_cell(factory, 1, "NM1", desk.band_of(5.2))
     assert [(m["beatmap_id"], m["main_slot"]) for m in own] == [(1, None)]
+
+
+async def test_catalogue_audit_flags_rule_violations_and_scores_cells_and_slots(factory):
+    async with factory() as session:
+        # 5 clean NM4 maps in 6.5-7.0 from 4 mappers -> 100% cell health and ready=1
+        for idx, mapper in enumerate(("Alpha", "Beta", "Gamma", "Delta", "Alpha"), start=100):
+            digest = f"{idx:032x}"
+            session.add(DuelMapRevision(beatmap_id=idx, beatmapset_id=idx * 10, hash=digest, status="ok", ranked_status="ranked", mapper=mapper))
+            session.add(DuelMapAssignment(beatmap_id=idx, slot="NM4", state="HUMAN_APPROVED", revision_hash=digest, admitted=True))
+            session.add(DuelMapAnalysis(revision_hash=digest, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                        stars=6.7, features={"effective": {"ar": 9.2, "cs": 4.0}, "length_seconds": 180.0, "strain": {"peak_concentration": 1.6}}))
+        # HR2 map with CS 4.6 unmodded (5.98 under HR -> cs_low) + spiky
+        d_hr = f"{201:032x}"
+        session.add(DuelMapRevision(beatmap_id=201, beatmapset_id=2010, hash=d_hr, status="ok", ranked_status="ranked", mapper="Solo"))
+        session.add(DuelMapAssignment(beatmap_id=201, slot="HR2", state="HUMAN_APPROVED", revision_hash=d_hr, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_hr, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=5.8, features={"effective": {"ar": 9.2, "cs": 4.6}, "length_seconds": 150.0, "strain": {"peak_concentration": 3.1}}))
+        session.add(DuelMapAnalysis(revision_hash=d_hr, mods="NFHR", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.2, features={"effective": {"ar": 10.0, "cs": 5.98}}))
+        # HD2 map with AR 8.8 (ar_high) + Short Ver. (trimmed)
+        d_hd = f"{202:032x}"
+        session.add(DuelMapRevision(beatmap_id=202, beatmapset_id=2020, hash=d_hd, status="ok", ranked_status="ranked", mapper="Solo", title="Track (Short Ver.)"))
+        session.add(DuelMapAssignment(beatmap_id=202, slot="HD2", state="HUMAN_APPROVED", revision_hash=d_hd, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_hd, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.1, features={"effective": {"ar": 8.8, "cs": 4.0}, "length_seconds": 140.0}))
+        session.add(DuelMapAnalysis(revision_hash=d_hd, mods="NFHD", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.1, features={"effective": {"ar": 8.8, "cs": 4.0}}))
+        # DT1 map shorter than 1:45 (short) + 2 off feedback votes (off_feedback)
+        d_dt = f"{203:032x}"
+        session.add(DuelMapRevision(beatmap_id=203, beatmapset_id=2030, hash=d_dt, status="ok", ranked_status="ranked", mapper="Solo"))
+        session.add(DuelMapAssignment(beatmap_id=203, slot="DT1", state="HUMAN_APPROVED", revision_hash=d_dt, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_dt, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=4.8, features={"effective": {"ar": 8.5, "cs": 4.0}, "length_seconds": 95.0}))
+        session.add(DuelMapAnalysis(revision_hash=d_dt, mods="NFDT", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.8, features={"effective": {"ar": 10.0, "cs": 4.0}, "length_seconds": 63.0}))
+        session.add_all([
+            DuelFeedback(duel_id="done-1", player_id=1, slot="DT1", beatmap_id=203, played=True, fit_label="off", history=[]),
+            DuelFeedback(duel_id="done-1", player_id=2, slot="DT1", beatmap_id=203, played=True, fit_label="off", history=[]),
+        ])
+        await session.commit()
+
+    found = await desk.coverage(factory, 1)
+    nm4 = found["health"]["NM4"]
+    b_nm4 = desk.band_of(6.7)
+    assert nm4["cells"][b_nm4] == {"score": 100, "issues": 0, "mappers": 4, "skew": False}
+    assert nm4["ready"] == 1 and nm4["issues"] == 0 and nm4["mappers"] == 4
+
+    assert found["health"]["HR2"]["issues"] == 1
+    assert found["health"]["HD2"]["issues"] == 1
+    assert found["health"]["DT1"]["issues"] == 1
+
+    hr_cell = await desk.coverage_cell(factory, 1, "HR2", desk.band_of(6.2))
+    assert hr_cell[0]["warnings"] == ["cs_low", "spiky"]
+    hd_cell = await desk.coverage_cell(factory, 1, "HD2", desk.band_of(6.1))
+    assert set(hd_cell[0]["warnings"]) == {"trimmed", "ar_high"}
+    dt_cell = await desk.coverage_cell(factory, 1, "DT1", desk.band_of(6.8))
+    assert set(dt_cell[0]["warnings"]) == {"short", "off_feedback"}

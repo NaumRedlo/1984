@@ -1,3 +1,4 @@
+from collections import Counter
 import os
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
@@ -338,6 +339,58 @@ def catalogue_level(assignment, revision):
     return catalog.playable(assignment, revision)
 
 
+HD2_AR_LIMIT = 8.5
+HR2_CS_LIMIT = 6.0
+PEAK_LIMIT = 2.5
+SHORT_LIMITS = {"DT": 105.0, "TB": 180.0}
+SHORT_DEFAULT = 75.0
+
+
+def audit_map(slot: str, revision: Optional[DuelMapRevision], plain: Optional[dict[str, Any]],
+              hr: Optional[dict[str, Any]], feedback: list[DuelFeedback]) -> list[str]:
+    warnings: list[str] = []
+    if revision is not None and catalog.doubted(revision):
+        warnings.append("trimmed")
+    plain_eff = (plain or {}).get("effective") or {}
+    hr_eff = (hr or {}).get("effective") or {}
+    ar = plain_eff.get("ar")
+    if slot == "HD2" and isinstance(ar, (int, float)) and float(ar) > HD2_AR_LIMIT:
+        warnings.append("ar_high")
+    hr_cs = hr_eff.get("cs")
+    if hr_cs is None and isinstance(plain_eff.get("cs"), (int, float)):
+        hr_cs = min(10.0, float(plain_eff["cs"]) * 1.3)
+    if slot == "HR2" and isinstance(hr_cs, (int, float)) and float(hr_cs) < HR2_CS_LIMIT - 1e-6:
+        warnings.append("cs_low")
+    length = (plain or {}).get("length_seconds")
+    min_len = SHORT_LIMITS.get(slot[:2], SHORT_DEFAULT)
+    if isinstance(length, (int, float)) and float(length) > 0 and float(length) < min_len:
+        warnings.append("short")
+    peak = ((plain or {}).get("strain") or {}).get("peak_concentration")
+    if isinstance(peak, (int, float)) and float(peak) > PEAK_LIMIT:
+        warnings.append("spiky")
+    fits = sum(1 for row in feedback if row.fit_label == "fits")
+    off = sum(1 for row in feedback if row.fit_label == "off")
+    if off >= 2 and off / max(1, fits + off) > 0.25:
+        warnings.append("off_feedback")
+    return warnings
+
+
+def _cell_health(items: list[tuple[Optional[str], list[str]]]) -> dict[str, Any]:
+    count = len(items)
+    if count == 0:
+        return {"score": 0, "issues": 0, "mappers": 0, "skew": False}
+    issues = sum(1 for _, warnings in items if warnings)
+    clean = count - issues
+    counts = Counter(name.strip().lower() for name, _ in items if name and name.strip())
+    mappers = len(counts)
+    skew = count >= 3 and bool(counts) and max(counts.values()) > count / 2
+    fill = min(1.0, count / ENOUGH)
+    purity = clean / count
+    variety = min(1.0, mappers / min(count, 4)) if mappers > 0 else 1.0
+    score = round(100 * (0.50 * fill + 0.35 * purity + 0.15 * variety))
+    return {"score": score, "issues": issues, "mappers": mappers, "skew": skew}
+
+
 def catalogue_mods(slot):
     return "".join(SLOT_MODS[slot]) if slot in SLOT_MODS else importer.GROUP_MODS[slot[:2]]
 
@@ -352,6 +405,8 @@ async def counted(session) -> dict[str, Any]:
     slots.extend(sorted({assignment.slot for assignment, _ in rows if reserved(assignment.slot or "")} - set(slots)))
     grid = {slot: [0] * len(BANDS) for slot in slots}
     extra = {slot: [0] * len(BANDS) for slot in slots}
+    cells_audit: dict[str, list[list[tuple[Optional[str], list[str]]]]] = {slot: [[] for _ in BANDS] for slot in slots}
+    slot_mappers: dict[str, set[str]] = {slot: set() for slot in slots}
     totals = {"playable": 0, "human": 0, "uncertain": 0, "quarantined": 0, "unassigned": 0}
     listed = []
     for assignment, revision in rows:
@@ -366,23 +421,58 @@ async def counted(session) -> dict[str, Any]:
             continue
         secondary = catalog.secondary_of(assignment) if assignment.state == catalog.HUMAN_APPROVED else None
         listed.append((assignment, revision, level, secondary if secondary in extra else None))
-    stars = await _stars(session, [(revision.hash, catalogue_mods(slot)) for assignment, revision, _, secondary in listed
-                                   for slot in (assignment.slot, secondary) if slot is not None])
+    wanted_analyses: set[tuple[str, str]] = set()
+    for assignment, revision, _, secondary in listed:
+        wanted_analyses.add((revision.hash, importer.SEEN_AS))
+        wanted_analyses.add((revision.hash, "NFHR"))
+        for slot in (assignment.slot, secondary):
+            if slot is not None:
+                wanted_analyses.add((revision.hash, catalogue_mods(slot)))
+    analyses = await _analyses(session, wanted_analyses)
+    feedback = await _feedback(session, [int(assignment.beatmap_id) for assignment, _, _, _ in listed])
     for assignment, revision, level, secondary in listed:
-        own = stars.get((revision.hash, catalogue_mods(assignment.slot)))
+        own_row = analyses.get((revision.hash, catalogue_mods(assignment.slot)))
+        own = own_row.stars if own_row is not None else None
         if not in_catalogue(own):
             continue
-        grid[assignment.slot][band_of(float(own))] += 1
+        band = band_of(float(own))
+        grid[assignment.slot][band] += 1
+        plain_row = analyses.get((revision.hash, importer.SEEN_AS))
+        hr_row = analyses.get((revision.hash, "NFHR"))
+        warnings = audit_map(
+            assignment.slot,
+            revision,
+            plain_row.features if plain_row is not None else None,
+            hr_row.features if hr_row is not None else None,
+            feedback.get(int(assignment.beatmap_id), []),
+        )
+        cells_audit[assignment.slot][band].append((revision.mapper, warnings))
+        if revision.mapper and revision.mapper.strip():
+            slot_mappers[assignment.slot].add(revision.mapper.strip().lower())
         totals["playable"] += 1
         if level == "human":
             totals["human"] += 1
         elif level == "uncertain":
             totals["uncertain"] += 1
         if secondary is not None:
-            held = stars.get((revision.hash, catalogue_mods(secondary)))
+            held_row = analyses.get((revision.hash, catalogue_mods(secondary)))
+            held = held_row.stars if held_row is not None else None
             if in_catalogue(held):
                 extra[secondary][band_of(float(held))] += 1
-    return {"bands": list(BANDS), "slots": slots, "grid": grid, "secondary": extra, "totals": totals}
+    health = {}
+    for slot in slots:
+        cell_stats = [_cell_health(items) for items in cells_audit[slot]]
+        ready = sum(1 for i, stats in enumerate(cell_stats) if grid[slot][i] >= ENOUGH and stats["issues"] == 0)
+        issues = sum(stats["issues"] for stats in cell_stats)
+        score = round(sum(stats["score"] for stats in cell_stats) / len(cell_stats)) if cell_stats else 0
+        health[slot] = {
+            "score": score,
+            "ready": ready,
+            "issues": issues,
+            "mappers": len(slot_mappers[slot]),
+            "cells": cell_stats,
+        }
+    return {"bands": list(BANDS), "slots": slots, "grid": grid, "secondary": extra, "totals": totals, "health": health}
 
 async def inspect_map(factory, actor: int, beatmap_id: int, owners: tuple[int, ...] = ()) -> Optional[dict[str, Any]]:
     async with factory() as session:
@@ -429,15 +519,26 @@ async def coverage_cell(factory, actor: int, slot: str, band: int, owners: tuple
         listed = [(assignment, revision, level) for assignment, revision, level in listed
                   if in_catalogue(stars.get((revision.hash, catalogue_mods(assignment.slot))))
                   and in_catalogue(own := stars.get((revision.hash, catalogue_mods(slot)))) and band_of(float(own)) == band]
-        seen = await _analyses(session, {(revision.hash, mods) for _, revision, _ in listed for mods in (importer.SEEN_AS, *importer.VIEWED)}) if model is not None else {}
+        seen = await _analyses(session, {(revision.hash, mods) for _, revision, _ in listed for mods in (importer.SEEN_AS, *importer.VIEWED)})
+        feedback = await _feedback(session, [int(assignment.beatmap_id) for assignment, _, _ in listed])
         found = []
         for assignment, revision, level in listed:
             own = stars[(revision.hash, catalogue_mods(slot))]
+            plain_row = seen.get((revision.hash, importer.SEEN_AS))
+            hr_row = seen.get((revision.hash, "NFHR"))
+            warnings = audit_map(
+                slot,
+                revision,
+                plain_row.features if plain_row is not None else None,
+                hr_row.features if hr_row is not None else None,
+                feedback.get(int(assignment.beatmap_id), []),
+            )
             found.append({"beatmap_id": int(assignment.beatmap_id), "beatmapset_id": int(revision.beatmapset_id) if revision.beatmapset_id else None,
                           "tier": assignment.tier, "typical": _typical(model, slot, revision.hash, seen),
                           "stars": float(own), "level": level, "mapper": revision.mapper, "artist": revision.artist, "title": revision.title,
                           "version": revision.version, "reviewer": names.get(assignment.reviewer_id),
-                          "main_slot": assignment.slot if assignment.slot != slot else None})
+                          "main_slot": assignment.slot if assignment.slot != slot else None,
+                          "warnings": warnings})
         return sorted(found, key=lambda item: (item["main_slot"] is not None, TIER_ORDER.get(item["tier"], 1), -(item["typical"] or 0.0), item["stars"]))
 
 async def _stuck_detail(session, duel: Duel) -> dict[str, Any]:
