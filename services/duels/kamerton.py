@@ -14,7 +14,7 @@ from services.duels.gbdt import MulticlassGBDT
 from services.duels.rules import RESERVE_SLOTS, SLOTS
 from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel,
                                        _effective_weights, _get, _matrix, _numbers, _softmax, calibrate_slot_temperatures,
-                                       calibrate_temperature, checked_normaliser, levels_of, report, seen_vector, targets_of, vector)
+                                       calibrate_temperature, checked_normaliser, hd2_ar_limit, levels_of, report, seen_vector, targets_of, vector)
 
 SKILLS = ("aim", "stream", "alt", "speed", "burst", "tech", "reading", "gimmick", "precision", "mix")
 MODS = ("NM", "HD", "HR", "DT", "FM")
@@ -175,6 +175,7 @@ class Example:
     tier: Optional[str] = None
     reasons: tuple[str, ...] = ()
     feedback_verified: bool = False
+    stars: Optional[float] = None
 
     @property
     def share(self) -> float:
@@ -245,14 +246,16 @@ class SkillModModel:
         classes = tuple(sorted({example.slot for example in known} | set(SLOTS), key=lambda slot: (slot not in SLOTS, slot)))
         return cls(skill_norm, skill_weights, skill_bias, mod_norm, mod_weights, mod_bias, classes)
 
-    def scores(self, plain: dict[str, Any], views: dict[str, dict[str, Any]], base_ar: float, hr_cs: float) -> dict[str, float]:
+    def scores(self, plain: dict[str, Any], views: dict[str, dict[str, Any]], base_ar: float, hr_cs: float,
+               stars: Optional[float] = None) -> dict[str, float]:
         example = Example(plain, views, "", 0, 0)
         skills: dict[str, list[float]] = {}
         mod_row = self.mod_norm.apply(seen_vector(plain, views))
+        ar_limit = hd2_ar_limit(stars)
         found = {}
         for slot in self.classes:
             mod, parts = PARTS[slot]
-            if mod not in self.mod_weights or (slot == "HD2" and base_ar > HD2_MOST_AR) or (slot == "HR2" and hr_cs < HR2_LEAST_CS):
+            if mod not in self.mod_weights or (slot == "HD2" and base_ar > ar_limit) or (slot == "HR2" and hr_cs < HR2_LEAST_CS):
                 continue
             view = VIEW_OF[mod]
             if view not in skills:
@@ -263,8 +266,9 @@ class SkillModModel:
         total = sum(found.values()) or 1.0
         return {slot: value / total for slot, value in found.items()}
 
-    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
-        probabilities = self.scores(features, views or {}, base_ar, hr_cs)
+    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None,
+                stars: Optional[float] = None) -> Prediction:
+        probabilities = self.scores(features, views or {}, base_ar, hr_cs, stars=stars)
         ranked = sorted(probabilities, key=lambda slot: -probabilities[slot])
         best = ranked[0] if ranked else None
         probability = probabilities.get(best, 0.0)
@@ -435,9 +439,10 @@ class StackedModel:
                     row_std, scores = fold_model.raw_scores(rows[i])
                     g_scores = fold_gbdt.raw_scores(row_std) if fold_gbdt is not None else None
                     base_ar, hr_cs = known[i].gates()
+                    ar_limit = hd2_ar_limit(known[i].stars)
                     aligned_lin, aligned_gbdt = [], []
                     for c in slots.classes:
-                        if (c == "HD2" and base_ar > HD2_MOST_AR) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
+                        if (c == "HD2" and base_ar > ar_limit) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
                             aligned_lin.append(-100.0)
                             aligned_gbdt.append(-100.0)
                         elif c in class_index:
@@ -484,7 +489,8 @@ class StackedModel:
         return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots,
                    quality=quality, gbdt=gbdt, gbdt_weight=gbdt_weight, slot_temperatures=slot_temperatures or None)
 
-    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
+    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None,
+                stars: Optional[float] = None) -> Prediction:
         raw = seen_vector(features, views) + self.layer.both(features, views or {})
         model = self.slots
         row, scores = model.raw_scores(raw)
@@ -492,7 +498,8 @@ class StackedModel:
             g_scores = self.gbdt.raw_scores(row)
             w = self.gbdt_weight
             scores = [(1.0 - w) * ls + w * gs for ls, gs in zip(scores, g_scores)]
-        allowed = [(name != "HD2" or base_ar <= HD2_MOST_AR) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
+        ar_limit = hd2_ar_limit(stars)
+        allowed = [(name != "HD2" or base_ar <= ar_limit) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
         masked = [score if ok else -math.inf for score, ok in zip(scores, allowed)]
         best_raw = max(range(len(model.classes)), key=masked.__getitem__)
         base_temp = model.temperature if model.temperature > 0 else 1.0

@@ -22,13 +22,20 @@ def test_tournament_tags_are_read_in_every_spelling(said, tournaments, stages, s
     assert found["raw"] == (said or "")
 
 
-@pytest.mark.parametrize("title,version,trimmed", [
-    ("Kyouran Hey Kids!! (TV Size)", "Insane", True), ("Song (Cut Ver.)", "Extra", True), ("Song (Sped Up Ver.)", "Expert", True),
-    ("Song", "Speed Up", True), ("Song", "TV Ver.", True), ("Speedcore 300", "Extra", False), ("Blue Zenith", "FOUR DIMENSIONS", False),
-    ("Song (Game Ver.)", "Insane", False), ("Song", "Game Ver. Extra", False),
+@pytest.mark.parametrize("title,version,length,trimmed", [
+    ("Kyouran Hey Kids!! (TV Size)", "Insane", 130, True),
+    ("Song (Cut Ver.)", "Extra", 95, True),
+    ("Song (Cut Ver.)", "Extra", 120, False),
+    ("Song (Sped Up Ver.)", "Expert", 180, True),
+    ("Song", "Speed Up", 180, True),
+    ("Song", "TV Ver.", 180, True),
+    ("Speedcore 300", "Extra", 180, False),
+    ("Blue Zenith", "FOUR DIMENSIONS", 240, False),
+    ("Song (Game Ver.)", "Insane", 120, False),
+    ("Song", "Game Ver. Extra", 120, False),
 ])
-def test_cut_sped_up_and_tv_size_versions_are_spotted(title, version, trimmed):
-    assert tags.trimmed(title, version) is trimmed
+def test_cut_sped_up_and_tv_size_versions_are_spotted(title, version, length, trimmed):
+    assert tags.trimmed(title, version, length=length) is trimmed
 
 
 

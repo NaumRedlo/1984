@@ -19,6 +19,16 @@ OUTSIDE_SHARE = 0.20
 HD2_MOST_AR = 8.5
 HR2_LEAST_CS = 6.0
 
+
+def hd2_ar_limit(stars: Optional[float] = None) -> float:
+    if stars is None:
+        return HD2_MOST_AR
+    if float(stars) >= 8.0:
+        return 9.0
+    if float(stars) >= 6.5:
+        return 8.8
+    return HD2_MOST_AR
+
 def _get(source: dict[str, Any], path: str) -> float:
     value: Any = source
     for key in path.split("."):
@@ -404,12 +414,14 @@ class SlotModel:
         scores = [b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)]
         return row, scores
 
-    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None) -> Prediction:
+    def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None,
+                stars: Optional[float] = None) -> Prediction:
         raw = seen_vector(features, views, self.paths)
         row, scores = self.raw_scores(raw)
         classes = self.classes
         temp = self.temperature if self.temperature > 0 else 1.0
-        allowed = [name != "HD2" or base_ar <= HD2_MOST_AR for name in classes]
+        ar_limit = hd2_ar_limit(stars)
+        allowed = [name != "HD2" or base_ar <= ar_limit for name in classes]
         allowed = [ok and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for ok, name in zip(allowed, classes)]
         kept = [score / temp if ok else -math.inf for score, ok in zip(scores, allowed)]
         probabilities = _softmax(kept)

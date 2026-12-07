@@ -29,12 +29,14 @@ def predicted(model, revision, analyses) -> Optional[Candidate]:
     hr = analyses.get("NFHR")
     if plain is None or hr is None or revision.status != "ok" or revision.ranked_status != "ranked":
         return None
+    length = (plain.features or {}).get("length_seconds")
     prediction = model.predict(plain.features, plain.features["effective"]["ar"], hr.features["effective"]["cs"],
-                               {mods: row.features for mods, row in analyses.items() if mods in importer.VIEWED})
+                               {mods: row.features for mods, row in analyses.items() if mods in importer.VIEWED},
+                               stars=plain.stars)
     if prediction.slot not in SLOT_MODS or catalog.confidence_level(prediction.probability, prediction.margin) != "confident":
         return None
     measured = analyses.get("".join(SLOT_MODS[prediction.slot]))
-    if measured is None or not in_catalogue(measured.stars) or catalog.barred(revision) or catalog.doubted(revision):
+    if measured is None or not in_catalogue(measured.stars) or catalog.barred(revision, length=length) or catalog.doubted(revision, length=length):
         return None
     return Candidate(int(revision.beatmap_id), int(revision.beatmapset_id), revision.mapper or "", prediction.slot,
                      float(measured.stars), "confident", prediction.probability, revision.hash, source="model", model_version=model.version)

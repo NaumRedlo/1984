@@ -242,11 +242,11 @@ async def admit(session, beatmap_id: int, digest: str, ok: bool, reason: Optiona
         await quarantine(session, beatmap_id, reason or "parse_failed", now)
     await session.flush()
 
-def barred(revision_row: DuelMapRevision) -> bool:
-    return tags.trimmed(revision_row.title, revision_row.version)
+def barred(revision_row: DuelMapRevision, length: Optional[float] = None) -> bool:
+    return tags.trimmed(revision_row.title, revision_row.version, length=length)
 
-def doubted(revision_row: DuelMapRevision) -> bool:
-    return tags.doubted(revision_row.title, revision_row.version) or tags.tagged_short(revision_row.tags)
+def doubted(revision_row: DuelMapRevision, length: Optional[float] = None) -> bool:
+    return tags.doubted(revision_row.title, revision_row.version, length=length) or tags.tagged_short(revision_row.tags, length=length)
 
 def playable(row: DuelMapAssignment, revision_row: Optional[DuelMapRevision], trusted: Optional[frozenset[str]] = None) -> Optional[str]:
     if row.slot not in SLOTS or not row.admitted or revision_row is None or revision_row.status != "ok" or barred(revision_row):

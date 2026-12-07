@@ -13,6 +13,7 @@ from services.duels import balance, catalog, importer, states
 from services.duels.features import FEATURE_VERSION
 from services.duels.generator import SLOT_MODS
 from services.duels.rules import SLOTS, RESERVE_SLOTS, STARS_MOST, in_catalogue, reserved
+from services.duels.slot_model import hd2_ar_limit
 from utils.timeutils import utcnow
 
 BANDS = (5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5)
@@ -120,11 +121,19 @@ def _opinion(rows: list[DuelFeedback], played: int) -> dict[str, Any]:
     return {"played": played, "fits": fits["fits"], "off": fits["off"], "difficulty": difficulty,
             "comments": [row.comment for row in rows if row.comment][-5:]}
 
-def _explain(model, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+def _predict(model, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, Any]] = None,
+             stars: Optional[float] = None):
+    try:
+        return model.predict(features, base_ar, hr_cs, views, stars=stars)
+    except TypeError:
+        return model.predict(features, base_ar, hr_cs, views)
+
+def _explain(model, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, Any]] = None,
+             stars: Optional[float] = None) -> Optional[dict[str, Any]]:
     if model is None or not features:
         return None
     try:
-        prediction = model.predict(features, base_ar, hr_cs, views)
+        prediction = _predict(model, features, base_ar, hr_cs, views, stars=stars)
     except Exception:
         return None
     ranked = sorted(((slot, value) for slot, value in prediction.probabilities.items() if slot != "OTHER"), key=lambda pair: -pair[1])[:4]
@@ -214,14 +223,19 @@ async def _revisions(session, beatmap_ids) -> dict[int, DuelMapRevision]:
             found[int(row.beatmap_id)] = row
     return found
 
-async def _maps(session, wanted: list[tuple[int, Optional[str], Optional[str]]], model) -> list[dict[str, Any]]:
+async def _maps_bundle(session, wanted: list[tuple[int, Optional[str], Optional[str]]], model) -> tuple[list[dict[str, Any]], dict[int, DuelMapRevision], list[Optional[str]], dict[tuple[str, str], DuelMapAnalysis]]:
     revisions = await _revisions(session, [beatmap_id for beatmap_id, _, _ in wanted])
     digests = [digest or (revisions[beatmap_id].hash if beatmap_id in revisions else None) for beatmap_id, digest, _ in wanted]
     needed = {(digest, mods) for digest in digests for mods in (importer.SEEN_AS, *importer.VIEWED)}
     needed |= {(digest, "".join(SLOT_MODS[slot])) for digest, (_, _, slot) in zip(digests, wanted) if slot in SLOT_MODS}
     found = await _analyses(session, needed)
-    return [_described(beatmap_id, digest, revisions.get(beatmap_id), slot, found, model)
-            for (beatmap_id, _, slot), digest in zip(wanted, digests)]
+    described = [_described(beatmap_id, digest, revisions.get(beatmap_id), slot, found, model)
+                 for (beatmap_id, _, slot), digest in zip(wanted, digests)]
+    return described, revisions, digests, found
+
+async def _maps(session, wanted: list[tuple[int, Optional[str], Optional[str]]], model) -> list[dict[str, Any]]:
+    described, _, _, _ = await _maps_bundle(session, wanted, model)
+    return described
 
 async def _map(session, beatmap_id: int, digest: Optional[str], model, slot: Optional[str] = None) -> dict[str, Any]:
     return (await _maps(session, [(beatmap_id, digest, slot)], model))[0]
@@ -252,10 +266,30 @@ def _described(beatmap_id: int, digest: Optional[str], revision: Optional[DuelMa
             "tags": {key: (revision.tags or {}).get(key) or [] for key in ("tournaments", "stages", "slots")} | {"raw": (revision.tags or {}).get("raw") or ""} if revision is not None and revision.tags else None,
             "stars": (slotted or plain).stars if (slotted or plain) is not None else None, "plain_stars": plain.stars if plain is not None else None,
             "mods": mods, "revision": digest, "settings": settings, "length": played.get("length_seconds"), "bpm": bpm,
-            "model": _explain(model, features, effective.get("ar", 0.0), rock_cs, views)}
+            "model": _explain(model, features, effective.get("ar", 0.0), rock_cs, views, stars=plain.stars if plain is not None else None)}
 
 def _graded(assignment: Optional[DuelMapAssignment]) -> dict[str, Any]:
     return {"tier": assignment.tier if assignment is not None else None, "reasons": list((assignment.reasons if assignment is not None else None) or [])}
+
+def _interleave_by_slot(items: list[Any], slot_of: Callable[[Any], Optional[str]], slot_order: Callable[[str], Any]) -> list[Any]:
+    buckets: dict[str, list[Any]] = {}
+    for item in items:
+        key = slot_of(item) or ""
+        buckets.setdefault(key, []).append(item)
+    order = sorted(buckets, key=slot_order)
+    mixed: list[Any] = []
+    index = 0
+    while True:
+        added = False
+        for key in order:
+            bucket = buckets[key]
+            if index < len(bucket):
+                mixed.append(bucket[index])
+                added = True
+        if not added:
+            break
+        index += 1
+    return mixed
 
 async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -> list[dict[str, Any]]:
     async with factory() as session:
@@ -266,14 +300,18 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
         held = {int(row.beatmap_id): row for row in (await session.scalars(
             select(DuelMapAssignment).where(DuelMapAssignment.beatmap_id.in_({int(review.beatmap_id) for review in reviews})))).all()} if reviews else {}
         seen = set()
-        for review in reviews:
+        first_seen: dict[str, int] = {}
+        review_entries: list[tuple[dict[str, Any], int, Optional[str], Optional[str]]] = []
+        for pos, review in enumerate(reviews):
             assignment = held.get(int(review.beatmap_id))
             seen.add(int(review.beatmap_id))
             slot = assignment.slot if assignment is not None else None
-            found.append(({"kind": "review", "id": review.id, "reason": review.reason, "since": _stamp(review.requested_at),
-                           "slot": slot, "secondary": catalog.secondary_of(assignment), **_graded(assignment),
-                           "state": assignment.state if assignment is not None else None, "opinions": True, "feedback": True},
-                          int(review.beatmap_id), review.revision_hash, slot))
+            first_seen.setdefault(slot or "", pos)
+            review_entries.append(({"kind": "review", "id": review.id, "reason": review.reason, "since": _stamp(review.requested_at),
+                                    "slot": slot, "secondary": catalog.secondary_of(assignment), **_graded(assignment),
+                                    "state": assignment.state if assignment is not None else None, "opinions": True, "feedback": True},
+                                   int(review.beatmap_id), review.revision_hash, slot))
+        found.extend(_interleave_by_slot(review_entries, lambda entry: entry[3], lambda slot: first_seen.get(slot, QUEUE_MOST)))
         slot_counts = dict((await session.execute(
             select(DuelMapAssignment.slot, func.count(DuelMapAssignment.beatmap_id))
             .where(DuelMapAssignment.state.in_((catalog.HUMAN_APPROVED, catalog.AUTO_ASSIGNED)),
@@ -284,21 +322,28 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
         unsure = (await session.execute(select(DuelMapAssignment, DuelMapRevision).join(DuelMapRevision, current, isouter=True)
                                         .where(DuelMapAssignment.state == catalog.AUTO_ASSIGNED, DuelMapAssignment.admitted.is_(True))
                                         .order_by(DuelMapAssignment.margin, DuelMapAssignment.confidence))).all()
-        for assignment, revision in sorted(
-            unsure,
-            key=lambda row: (
-                not (row[1] is not None and catalog.doubted(row[1])),
-                slot_counts.get(row[0].slot, 0),
-                row[0].margin if row[0].margin is not None else 1.0,
-                row[0].confidence if row[0].confidence is not None else 1.0,
-            ),
-        ):
-            if len(found) >= QUEUE_MOST:
-                break
+        unsure_candidates = []
+        for assignment, revision in unsure:
             if int(assignment.beatmap_id) in seen or (revision is not None and catalog.barred(revision)):
                 continue
             doubted = revision is not None and catalog.doubted(revision)
             if not doubted and catalog.confidence_level(assignment.confidence, assignment.margin) == "confident":
+                continue
+            unsure_candidates.append((assignment, revision, doubted))
+        unsure_candidates.sort(key=lambda row: (
+            not row[2],
+            row[0].margin if row[0].margin is not None else 1.0,
+            row[0].confidence if row[0].confidence is not None else 1.0,
+        ))
+        unsure_balanced = _interleave_by_slot(
+            unsure_candidates,
+            lambda row: row[0].slot,
+            lambda slot: (slot_counts.get(slot, 0), slot),
+        )
+        for assignment, revision, doubted in unsure_balanced:
+            if len(found) >= QUEUE_MOST:
+                break
+            if int(assignment.beatmap_id) in seen:
                 continue
             seen.add(int(assignment.beatmap_id))
             found.append(({"kind": "review", "id": None, "reason": "doubted" if doubted else "uncertain", "since": _stamp(assignment.updated_at), "slot": assignment.slot,
@@ -315,11 +360,21 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
             found.append(({"kind": "unassigned", "id": None, "reason": "unassigned", "since": _stamp(assignment.updated_at), "slot": None,
                            "state": assignment.state, "opinions": None, "feedback": None},
                           int(assignment.beatmap_id), assignment.revision_hash, None))
-        maps = await _maps(session, [(beatmap, digest, slot) for _, beatmap, digest, slot in found], model)
+        maps, revisions, digests, analyses = await _maps_bundle(session, [(beatmap, digest, slot) for _, beatmap, digest, slot in found], model)
         heard = [beatmap for task, beatmap, _, _ in found if task["opinions"]]
         feedback, played, now = await _feedback(session, heard), await _played(session, heard), utcnow()
-        for (task, beatmap, _, _), described in zip(found, maps):
+        for (task, beatmap, _, slot), described, digest in zip(found, maps, digests):
             task["map"] = described
+            plain_row = analyses.get((digest, importer.SEEN_AS)) if digest else None
+            hr_row = analyses.get((digest, "NFHR")) if digest else None
+            task["warnings"] = audit_map(
+                slot or "",
+                revisions.get(beatmap),
+                plain_row.features if plain_row is not None else None,
+                hr_row.features if hr_row is not None else None,
+                feedback.get(beatmap, []),
+                stars=described.get("stars"),
+            ) if slot else []
             if task["opinions"]:
                 task["opinions"] = _opinion(feedback.get(beatmap, []), played.get(beatmap, 0))
             if task["feedback"]:
@@ -347,23 +402,25 @@ SHORT_DEFAULT = 75.0
 
 
 def audit_map(slot: str, revision: Optional[DuelMapRevision], plain: Optional[dict[str, Any]],
-              hr: Optional[dict[str, Any]], feedback: list[DuelFeedback]) -> list[str]:
+              hr: Optional[dict[str, Any]], feedback: list[DuelFeedback],
+              stars: Optional[float] = None) -> list[str]:
     warnings: list[str] = []
-    if revision is not None and catalog.doubted(revision):
+    length = (plain or {}).get("length_seconds")
+    length_val = float(length) if isinstance(length, (int, float)) and float(length) > 0 else None
+    if revision is not None and catalog.doubted(revision, length=length_val):
         warnings.append("trimmed")
     plain_eff = (plain or {}).get("effective") or {}
     hr_eff = (hr or {}).get("effective") or {}
     ar = plain_eff.get("ar")
-    if slot == "HD2" and isinstance(ar, (int, float)) and float(ar) > HD2_AR_LIMIT:
+    if slot == "HD2" and isinstance(ar, (int, float)) and float(ar) > hd2_ar_limit(stars):
         warnings.append("ar_high")
     hr_cs = hr_eff.get("cs")
     if hr_cs is None and isinstance(plain_eff.get("cs"), (int, float)):
         hr_cs = min(10.0, float(plain_eff["cs"]) * 1.3)
     if slot == "HR2" and isinstance(hr_cs, (int, float)) and float(hr_cs) < HR2_CS_LIMIT - 1e-6:
         warnings.append("cs_low")
-    length = (plain or {}).get("length_seconds")
     min_len = SHORT_LIMITS.get(slot[:2], SHORT_DEFAULT)
-    if isinstance(length, (int, float)) and float(length) > 0 and float(length) < min_len:
+    if length_val is not None and length_val < min_len:
         warnings.append("short")
     peak = ((plain or {}).get("strain") or {}).get("peak_concentration")
     if isinstance(peak, (int, float)) and float(peak) > PEAK_LIMIT:
@@ -445,6 +502,7 @@ async def counted(session) -> dict[str, Any]:
             plain_row.features if plain_row is not None else None,
             hr_row.features if hr_row is not None else None,
             feedback.get(int(assignment.beatmap_id), []),
+            stars=float(own),
         )
         cells_audit[assignment.slot][band].append((revision.mapper, warnings))
         if revision.mapper and revision.mapper.strip():
@@ -481,9 +539,24 @@ async def inspect_map(factory, actor: int, beatmap_id: int, owners: tuple[int, .
         if assignment is None:
             return None
         model = await balance.working_model(factory)
+        maps, revisions, digests, analyses = await _maps_bundle(session, [(beatmap_id, assignment.revision_hash, assignment.slot)], model)
+        described = maps[0]
+        digest = digests[0]
+        plain_row = analyses.get((digest, importer.SEEN_AS)) if digest else None
+        hr_row = analyses.get((digest, "NFHR")) if digest else None
+        fb_rows = (await _feedback(session, [beatmap_id])).get(beatmap_id, [])
+        played = (await _played(session, [beatmap_id])).get(beatmap_id, 0)
+        warnings = audit_map(
+            assignment.slot or "",
+            revisions.get(beatmap_id),
+            plain_row.features if plain_row is not None else None,
+            hr_row.features if hr_row is not None else None,
+            fb_rows,
+            stars=described.get("stars"),
+        ) if assignment.slot else []
         return {"kind": "review", "id": None, "reason": "manual", "slot": assignment.slot, "secondary": catalog.secondary_of(assignment),
-                **_graded(assignment), "state": assignment.state, "map": await _map(session, beatmap_id, assignment.revision_hash, model, assignment.slot),
-                "opinions": await _opinions(session, beatmap_id)}
+                **_graded(assignment), "state": assignment.state, "map": described,
+                "opinions": _opinion(fb_rows, played), "warnings": warnings}
 
 def _typical(model, slot: str, digest: str, found: dict[tuple[str, str], DuelMapAnalysis]) -> Optional[float]:
     plain = found.get((digest, importer.SEEN_AS))
@@ -494,7 +567,7 @@ def _typical(model, slot: str, digest: str, found: dict[tuple[str, str], DuelMap
     rock_cs = (((rock.features or {}).get("effective") or {}).get("cs") if rock is not None else None) or effective.get("cs", 0.0)
     views = {mods: row.features for mods in importer.VIEWED if (row := found.get((digest, mods))) is not None and row.features}
     try:
-        return model.predict(plain.features, effective.get("ar", 0.0), rock_cs, views).probabilities.get(slot)
+        return _predict(model, plain.features, effective.get("ar", 0.0), rock_cs, views, stars=plain.stars).probabilities.get(slot)
     except Exception:
         return None
 
@@ -532,6 +605,7 @@ async def coverage_cell(factory, actor: int, slot: str, band: int, owners: tuple
                 plain_row.features if plain_row is not None else None,
                 hr_row.features if hr_row is not None else None,
                 feedback.get(int(assignment.beatmap_id), []),
+                stars=float(own),
             )
             found.append({"beatmap_id": int(assignment.beatmap_id), "beatmapset_id": int(revision.beatmapset_id) if revision.beatmapset_id else None,
                           "tier": assignment.tier, "typical": _typical(model, slot, revision.hash, seen),

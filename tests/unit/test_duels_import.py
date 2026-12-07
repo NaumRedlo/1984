@@ -725,7 +725,7 @@ async def test_tournament_tags_are_searched_first_and_trimmed_versions_are_skipp
     asked, taken = [], []
     tagged = [{"beatmap_id": 1, "status": "ranked", "length": 120, "artist": "A", "title": "Rebuilding", "version": "Extra", "stars": 6.1,
                "tags": "owc2024 qf nm2 quarterfinals"},
-              {"beatmap_id": 2, "status": "ranked", "length": 120, "artist": "A", "title": "Song (Cut Ver.)", "version": "Extra", "stars": 6.1,
+              {"beatmap_id": 2, "status": "ranked", "length": 95, "artist": "A", "title": "Song (Cut Ver.)", "version": "Extra", "stars": 6.1,
                "tags": "owc2024"}]
     plain = [{"beatmap_id": 3, "status": "ranked", "length": 120, "artist": "A", "title": "Song (TV Size)", "version": "Extra", "stars": 6.1},
              {"beatmap_id": 4, "status": "ranked", "length": 120, "artist": "A", "title": "Other", "version": "Extra", "stars": 6.1}]

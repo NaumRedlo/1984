@@ -469,3 +469,55 @@ async def test_catalogue_audit_flags_rule_violations_and_scores_cells_and_slots(
     assert set(hd_cell[0]["warnings"]) == {"trimmed", "ar_high"}
     dt_cell = await desk.coverage_cell(factory, 1, "DT1", desk.band_of(6.8))
     assert set(dt_cell[0]["warnings"]) == {"short", "off_feedback"}
+
+
+async def test_cut_ver_exemption_hd2_ar_tiers_and_balanced_queue_with_audit(factory):
+    async with factory() as session:
+        # Cut Ver. >= 2:00 (135s) is exempt from trimmed warning; HD2 AR 8.8 at 6.8* is allowed (tier 6.5-8.0 <= 8.8)
+        d_cut_ok = f"{301:032x}"
+        session.add(DuelMapRevision(beatmap_id=301, beatmapset_id=3010, hash=d_cut_ok, status="ok", ranked_status="ranked",
+                                    mapper="A", title="Long Track (Cut Ver.)"))
+        session.add(DuelMapAssignment(beatmap_id=301, slot="HD2", state="HUMAN_APPROVED", revision_hash=d_cut_ok, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_cut_ok, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.8, features={"effective": {"ar": 8.8, "cs": 4.0}, "length_seconds": 135.0}))
+        session.add(DuelMapAnalysis(revision_hash=d_cut_ok, mods="NFHD", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.8, features={"effective": {"ar": 8.8, "cs": 4.0}, "length_seconds": 135.0}))
+        # HD2 AR 9.0 at 8.3* is allowed (tier 8.0+ <= 9.0), while AR 9.1 at 8.3* triggers ar_high
+        d_hd_hi = f"{302:032x}"
+        session.add(DuelMapRevision(beatmap_id=302, beatmapset_id=3020, hash=d_hd_hi, status="ok", ranked_status="ranked", mapper="B"))
+        session.add(DuelMapAssignment(beatmap_id=302, slot="HD2", state="HUMAN_APPROVED", revision_hash=d_hd_hi, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_hd_hi, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=8.3, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 160.0}))
+        session.add(DuelMapAnalysis(revision_hash=d_hd_hi, mods="NFHD", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=8.3, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 160.0}))
+        # Unsure maps across 3 slots (DT1, NM4, HR2) — queue must interleave them round-robin and attach audit warnings
+        for idx, (slot, cs, peak) in enumerate([
+            ("DT1", 4.0, 1.5), ("DT1", 4.0, 1.5), ("DT1", 4.0, 1.5),
+            ("NM4", 4.0, 3.0), ("NM4", 4.0, 1.5),
+            ("HR2", 4.5, 1.5), ("HR2", 4.8, 1.5),
+        ], start=310):
+            digest = f"{idx:032x}"
+            session.add(DuelMapRevision(beatmap_id=idx, beatmapset_id=idx * 10, hash=digest, status="ok", ranked_status="ranked", mapper="M"))
+            session.add(DuelMapAssignment(beatmap_id=idx, slot=slot, state="AUTO_ASSIGNED", revision_hash=digest, admitted=True,
+                                          confidence=0.65, margin=0.12))
+            session.add(DuelMapAnalysis(revision_hash=digest, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                        stars=6.2, features={"effective": {"ar": 9.0, "cs": cs}, "length_seconds": 150.0, "strain": {"peak_concentration": peak}}))
+            session.add(DuelMapAnalysis(revision_hash=digest, mods="NFHR", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                        stars=6.5, features={"effective": {"ar": 10.0, "cs": min(10.0, cs * 1.3)}}))
+            session.add(DuelMapAnalysis(revision_hash=digest, mods="NFDT", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                        stars=7.2, features={"effective": {"ar": 10.3, "cs": cs}, "length_seconds": 100.0}))
+        await session.commit()
+
+    cut_cell = await desk.coverage_cell(factory, 1, "HD2", desk.band_of(6.8))
+    assert next(m for m in cut_cell if m["beatmap_id"] == 301)["warnings"] == []
+    hi_cell = await desk.coverage_cell(factory, 1, "HD2", desk.band_of(8.3))
+    assert next(m for m in hi_cell if m["beatmap_id"] == 302)["warnings"] == []
+
+    tasks = await desk.queue(factory, 1)
+    unsure_tasks = [t for t in tasks if t["reason"] == "uncertain"]
+    first_three_slots = [t["slot"] for t in unsure_tasks[:3]]
+    assert set(first_three_slots) == {"DT1", "NM4", "HR2"}, f"expected round-robin across slots, got {first_three_slots}"
+    by_id = {t["map"]["beatmap_id"]: t for t in unsure_tasks}
+    assert "spiky" in by_id[313]["warnings"]
+    assert "cs_low" in by_id[315]["warnings"]
+    assert by_id[316]["warnings"] == []

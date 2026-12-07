@@ -30,8 +30,10 @@ DESCRIBED_MOST = 2048
 described_sets: dict[int, str] = {}
 TOURNAMENT = re.compile(r"(owc20\d\d|moe20\d\d|roundtable\d*|trt\d*|perennial\d*)")
 PIECE = re.compile(r"((?:nm|hd|hr|dt|fm)[1-9]|qualifiers?|quals|qlf|ro\d+|quarterfinals?|qf|semifinals?|sf|grandfinals?|gf|finals?|tiebreaker|tb|f)")
-TRIMMED = re.compile(r"\bcut\s*ver|\bsp(?:ee|e)d\s*up|\btv\s*(?:size|ver)")
-DOUBTED = re.compile(r"\btv\s*edit|\bshort\s*(?:ver|edit|cut|size)|\b(?:game|movie|anime)\s*(?:ver|size|edit|cut)|\bnightcore\b|[(\[]\s*(?:cut|short)\s*[)\]]")
+TRIMMED = re.compile(r"\bsp(?:ee|e)d\s*up|\btv\s*(?:size|ver)")
+CUT_VER = re.compile(r"\bcut\s*ver|[(\[]\s*cut\s*[)\]]")
+DOUBTED = re.compile(r"\btv\s*edit|\bshort\s*(?:ver|edit|cut|size)|\b(?:game|movie|anime)\s*(?:ver|size|edit|cut)|\bnightcore\b|[(\[]\s*short\s*[)\]]")
+CUT_MIN_SECONDS = 120.0
 
 def _tournament(word: str) -> str:
     return "roundtable" + word[3:] if word.startswith("trt") else word
@@ -100,12 +102,23 @@ async def description_of(osu, set_id: Optional[int]) -> str:
         described_sets[set_id] = plain(said.get("description") if isinstance(said, dict) else said)
     return described_sets[set_id]
 
-def trimmed(*names: Optional[str]) -> bool:
-    return any(TRIMMED.search((name or "").lower()) for name in names)
+def cut_ver(*names: Optional[str]) -> bool:
+    return any(CUT_VER.search((name or "").lower()) for name in names)
 
-def doubted(*names: Optional[str]) -> bool:
-    return any(DOUBTED.search((name or "").lower()) for name in names)
+def trimmed(*names: Optional[str], length: Optional[float] = None) -> bool:
+    if any(TRIMMED.search((name or "").lower()) for name in names):
+        return True
+    if length is not None and float(length) < CUT_MIN_SECONDS and cut_ver(*names):
+        return True
+    return False
 
-def tagged_short(said: Any) -> bool:
+def doubted(*names: Optional[str], length: Optional[float] = None) -> bool:
+    if any(DOUBTED.search((name or "").lower()) for name in names):
+        return True
+    if cut_ver(*names) and (length is None or float(length) < CUT_MIN_SECONDS):
+        return True
+    return False
+
+def tagged_short(said: Any, length: Optional[float] = None) -> bool:
     raw = said.get("raw") if isinstance(said, dict) else None
-    return bool(raw) and (trimmed(raw) or doubted(raw))
+    return bool(raw) and (trimmed(raw, length=length) or doubted(raw, length=length))
