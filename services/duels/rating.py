@@ -138,6 +138,32 @@ async def projection(session, duel: Duel, viewer_id: Optional[int], version: str
     after = glicko.update(before, [glicko.Game(await held(other), 1.0 if duel.winner_id == viewer_id else 0.0)])
     return {"before": round(before.rating), "after": round(after.rating)}
 
+async def _banners(session, people: list[DuelParticipant], now: datetime) -> dict[int, str]:
+    ids = [person.player_id for person in people]
+    if not ids:
+        return {}
+    from db.models.billing import BillingSubscription
+    from db.models.player import Player
+    from services.render_farm import billing, subscriptions
+
+    rows = (await session.execute(select(Player.id, Player.osu_user_id, Player.cover_url).where(Player.id.in_(ids)))).all()
+    covers = {pid: (osu_id, (cover or "").strip()) for pid, osu_id, cover in rows if (cover or "").strip()}
+    if not covers:
+        return {}
+    try:
+        subs = (await session.scalars(select(BillingSubscription).where(BillingSubscription.player_id.in_(list(covers.keys()))))).all()
+    except Exception:
+        subs = []
+    by_player: dict[int, list] = {}
+    for sub in subs:
+        by_player.setdefault(sub.player_id, []).append(sub)
+    allowed: dict[int, str] = {}
+    for pid, (osu_id, cover) in covers.items():
+        if osu_id in billing.CREATORS or any(subscriptions.counted(sub, now) for sub in by_player.get(pid, ())):
+            allowed[pid] = cover
+    return allowed
+
+
 async def meeting(session, duel: Duel, version: str = VERSION) -> dict[str, Any]:
     people = (await session.scalars(select(DuelParticipant).where(DuelParticipant.duel_id == duel.id))).all()
     ids = [person.player_id for person in people]
@@ -145,17 +171,22 @@ async def meeting(session, duel: Duel, version: str = VERSION) -> dict[str, Any]
         select(Duel.id, Duel.winner_id, DuelParticipant.player_id).join(DuelParticipant, DuelParticipant.duel_id == Duel.id)
         .where(DuelParticipant.player_id.in_(ids or [0]), Duel.state == "COMPLETED", Duel.winner_id.is_not(None), Duel.id != duel.id)
     )).all()
-    period = period_of(utcnow())
+    now = utcnow()
+    period = period_of(now)
+    banners = await _banners(session, people, now)
     found: dict[str, Any] = {"players": {}, "between": {}}
     for player in ids:
         row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player, DuelGlicko.version == version))
         shown = _as_rating(row, period) if row is not None else None
         calibrating = row is None or row.calibration_count < PARAMETERS["calibration_series"]
         mine = {duel_id: winner for duel_id, winner, who in done if who == player}
-        found["players"][str(player)] = {
+        entry: dict[str, Any] = {
             "rating": None if calibrating or shown is None else round(shown.rating), "rd": round(shown.rd) if shown is not None else None,
             "won": sum(1 for winner in mine.values() if winner == player), "lost": sum(1 for winner in mine.values() if winner != player),
         }
+        if player in banners:
+            entry["cover"] = banners[player]
+        found["players"][str(player)] = entry
     if len(ids) == 2:
         first = {duel_id: winner for duel_id, winner, who in done if who == ids[0]}
         shared = {duel_id: winner for duel_id, winner, who in done if who == ids[1] and duel_id in first}

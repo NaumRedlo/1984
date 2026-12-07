@@ -167,3 +167,49 @@ async def test_manual_reset_all_resets_ratings_immediately(factory):
     assert (await rating.standing(factory, 1, later))["provisional"] > 1500
     assert await rating.reset_all(factory, later + timedelta(minutes=5), reason="test") == 2
     assert (await rating.standing(factory, 1, later + timedelta(minutes=5)))["provisional"] == round(glicko.START_RATING)
+
+
+async def test_meeting_includes_banners_for_active_and_former_subscribers_only(factory):
+    from db.models.billing import BillingSubscription
+
+    async with factory() as session:
+        p1 = await session.get(Player, 1)
+        p2 = await session.get(Player, 2)
+        p3 = await session.get(Player, 3)
+        p1.cover_url = "https://assets.ppy.sh/user-profile-covers/101/active.jpg"
+        p2.cover_url = "https://assets.ppy.sh/user-profile-covers/102/former.jpg"
+        p3.cover_url = "https://assets.ppy.sh/user-profile-covers/103/free.jpg"
+        # p1: active subscriber; p2: former (expired) subscriber; p3: never paid
+        session.add_all([
+            BillingSubscription(
+                id="sub-active", player_id=1, plan_key="supporter", title="Сторонник", name="Сторонник",
+                amount="100", currency="RUB", periodicity="MONTHLY", email="a@example.org",
+                state="active", paid_until=datetime(2099, 1, 1),
+            ),
+            BillingSubscription(
+                id="sub-former", player_id=2, plan_key="supporter", title="Сторонник", name="Сторонник",
+                amount="100", currency="RUB", periodicity="MONTHLY", email="b@example.org",
+                state="expired", paid_until=datetime(2025, 1, 1),
+            ),
+            BillingSubscription(
+                id="sub-unpaid", player_id=3, plan_key="supporter", title="Сторонник", name="Сторонник",
+                amount="100", currency="RUB", periodicity="MONTHLY", email="c@example.org",
+                state="failed", paid_until=None,
+            ),
+        ])
+        duel_a = Duel(id="m1", mode="rated", state="WAITING_PLAYERS", rules_version="duels-v1", seed="s1")
+        duel_b = Duel(id="m2", mode="rated", state="WAITING_PLAYERS", rules_version="duels-v1", seed="s2")
+        session.add_all([duel_a, duel_b])
+        await session.flush()
+        session.add_all([
+            DuelParticipant(duel_id="m1", player_id=1, osu_user_id=101, side="A"),
+            DuelParticipant(duel_id="m1", player_id=2, osu_user_id=102, side="B"),
+            DuelParticipant(duel_id="m2", player_id=1, osu_user_id=101, side="A"),
+            DuelParticipant(duel_id="m2", player_id=3, osu_user_id=103, side="B"),
+        ])
+        await session.commit()
+        shown_ab = await rating.meeting(session, await session.get(Duel, "m1"))
+        shown_ac = await rating.meeting(session, await session.get(Duel, "m2"))
+    assert shown_ab["players"]["1"]["cover"] == "https://assets.ppy.sh/user-profile-covers/101/active.jpg"
+    assert shown_ab["players"]["2"]["cover"] == "https://assets.ppy.sh/user-profile-covers/102/former.jpg"
+    assert "cover" not in shown_ac["players"]["3"]
