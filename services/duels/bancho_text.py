@@ -62,7 +62,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("settings_players", re.compile(r"^Players: (?P<count>\d+)$")),
     ("settings_slot", re.compile(
         r"^Slot (?P<slot>\d+)\s+(?P<state>Not Ready|Ready|No Map)\s+https://osu\.ppy\.sh/u/(?P<user_id>\d+) (?P<user>.+?)\s*(?:\[(?P<tags>[^\]]*)\])?$")),
-    ("mods_set", re.compile(r"^(?:Enabled (?P<mods>.+?)(?:, disabled FreeMod)?|Disabled all mods, enabled FreeMod|Disabled all mods, disabled FreeMod|Disabled all mods)$")),
+    ("mods_set", re.compile(r"^(?:Enabled (?P<mods>.+?)(?:, (?:enabled|disabled) FreeMod)?|Disabled all mods(?:, (?:enabled|disabled) FreeMod)?)$", re.IGNORECASE)),
     ("settings_set", re.compile(r"^Changed match settings to (?P<size>\d+) slots, (?P<team>\w+), (?P<score>\w+)$")),
     ("size_set", re.compile(r"^Changed match to size (?P<size>\d+)$")),
     ("password_set", re.compile(r"^Changed the match password$")),
@@ -157,10 +157,13 @@ def problems(settings: Settings, beatmap: int, players: set[int], mods: set[str]
         found.append("score_mode")
     if settings.beatmap != beatmap:
         found.append("beatmap")
-    active = {name for name in settings.mods if name not in ("Freemod", "None")}
-    if {_MOD_NAMES.get(name, name) for name in active} != mods:
+    normalized = [name.strip() for name in settings.mods if name.strip()]
+    has_free = any(name.lower() == "freemod" for name in normalized)
+    active = {_MOD_NAMES.get(name, name) for name in normalized if name.lower() not in ("freemod", "none")}
+    mods_ok = active == mods or (free and active == (mods - {"NF"}))
+    if not mods_ok:
         found.append("mods")
-    if ("Freemod" in settings.mods) != free:
+    if has_free != free:
         found.append("freemod")
     seated = {slot["user_id"] for slot in settings.slots}
     if seated - players:

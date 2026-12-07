@@ -83,6 +83,8 @@ def test_every_player_needs_no_fail_and_exactly_the_slot_mods():
 def test_the_tiebreaker_lets_each_choose_hidden_or_hard_rock_but_nothing_else():
     free = _game(scores=[{"user_id": 2, "score": 9, "mods": ["HD", "HR"]}, {"user_id": 3, "score": 8, "mods": []}])
     assert judge(free, _expected(tiebreak=True)).state == "valid"
+    without_global_nf = _game(mods=[], scores=[{"user_id": 2, "score": 9, "mods": ["HD"]}, {"user_id": 3, "score": 8, "mods": []}])
+    assert judge(without_global_nf, _expected(tiebreak=True)).state == "valid"
     fast = _game(scores=[{"user_id": 2, "score": 9, "mods": ["DT"]}, {"user_id": 3, "score": 8, "mods": ["HD"]}])
     assert judge(fast, _expected(tiebreak=True)).reasons == ["mods:2"]
 

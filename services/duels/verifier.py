@@ -20,6 +20,7 @@ CHECKS = (5, 15, 30)
 CHECK_EVERY = 60
 
 ALLOWED_TB = ({"NF"}, {"NF", "HD"}, {"NF", "HR"}, {"NF", "HD", "HR"})
+ALLOWED_TB_FREE = (set(), {"HD"}, {"HR"}, {"HD", "HR"}, *ALLOWED_TB)
 
 def _moment(value: Optional[str]) -> Optional[datetime]:
     if not value:
@@ -99,11 +100,12 @@ def judge(game: dict[str, Any], expected: Expected) -> Verdict:
         user = int(score["user_id"])
         effective = global_mods | _mods(score.get("mods"))
         effective.discard("V2")
-        if "NF" not in effective:
+        if expected.tiebreak:
+            if effective not in ALLOWED_TB_FREE:
+                reasons.append(f"mods:{user}")
+        elif "NF" not in effective:
             reasons.append(f"no_fail:{user}")
-        elif expected.tiebreak and effective not in ALLOWED_TB:
-            reasons.append(f"mods:{user}")
-        elif not expected.tiebreak and effective != set(expected.mods):
+        elif effective != set(expected.mods):
             reasons.append(f"mods:{user}")
         said = points(score)
         if said is None:

@@ -51,6 +51,8 @@ def test_only_banchobot_speaks_for_the_room():
     ("Closed the match", "closed", {}),
     ("Match starts in 5 seconds", "countdown", {"seconds": 5}),
     ("Enabled NoFail, Hidden, disabled FreeMod", "mods_set", {"mods": "NoFail, Hidden"}),
+    ("Enabled NoFail, enabled FreeMod", "mods_set", {"mods": "NoFail"}),
+    ("Disabled all mods, enabled FreeMod", "mods_set", {}),
     ("Changed match settings to 2 slots, HeadToHead, ScoreV2", "settings_set", {"size": 2, "team": "HeadToHead", "score": "ScoreV2"}),
     ("You cannot create any more tournament matches. Please close any previous tournament matches you have open.", "refused", {}),
     ("Something nobody has seen yet", "unknown", {}),
@@ -76,6 +78,16 @@ def test_settings_are_gathered_and_checked_against_what_the_round_needs():
     assert problems(collected, 1, {2, 4}, {"NF"}, True) == ["beatmap", "mods", "freemod", "stranger", "missing"]
     collected.win = "Score"
     assert problems(collected, 658127, {2, 3}, {"NF", "HD"}, False) == ["score_mode"]
+
+    collected.win = "ScoreV2"
+    collected.mods = ["NoFail", "FreeMod"]
+    assert problems(collected, 658127, {2, 3}, {"NF"}, True) == []
+    collected.mods = ["FreeMod"]
+    assert problems(collected, 658127, {2, 3}, {"NF"}, True) == []
+    collected.mods = ["Freemod"]
+    assert problems(collected, 658127, {2, 3}, {"NF"}, True) == []
+    collected.mods = ["DoubleTime", "FreeMod"]
+    assert problems(collected, 658127, {2, 3}, {"NF"}, True) == ["mods"]
 
 def test_room_commands_follow_the_rules():
     assert setup_lines("kx4-river", ["Naum Redlo", "ennui"]) == [
