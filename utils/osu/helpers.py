@@ -5,7 +5,9 @@ from typing import Optional, Dict, Any
 from sqlalchemy import select
 
 from db.models.user import User
+from utils.i18n import t
 from utils.logger import get_logger
+from utils.osu.rulesets import RULESETS
 
 logger = get_logger(__name__)
 
@@ -14,6 +16,18 @@ _RECENT_CARD_CONTEXT: Dict[tuple[int, int], Dict[str, Any]] = {}
 _community_stats_cache: dict = {}
 _community_stats_ts: float = 0.0
 _COMMUNITY_STATS_TTL = 300
+
+def score_keyboard_data(beatmap_id: int, beatmapset_id: int, ruleset: int, lang: str) -> dict | None:
+    if not beatmap_id:
+        return None
+    mode = RULESETS.get(ruleset, "osu")
+    url = f"https://osu.ppy.sh/b/{beatmap_id}"
+    if beatmapset_id:
+        url = f"https://osu.ppy.sh/beatmapsets/{beatmapset_id}#{mode}/{beatmap_id}"
+    return {"inline_keyboard": [[
+        {"text": t("common.kb.beatmap", lang), "url": url},
+        {"text": t("common.kb.leaderboard", lang), "callback_data": f"lbm:{beatmap_id}::{ruleset}"},
+    ]]}
 
 def reported_full_combo(score: dict) -> bool | None:
     for key in ("is_perfect_combo", "legacy_perfect", "perfect"):

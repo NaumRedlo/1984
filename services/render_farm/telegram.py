@@ -1,8 +1,6 @@
 from dataclasses import dataclass
 from typing import AsyncIterator, Optional, Protocol
 
-from aiogram.types import InlineKeyboardMarkup
-
 
 @dataclass(frozen=True)
 class Chat:
@@ -57,7 +55,7 @@ class Telegram(Protocol):
     async def fetch(self, file_id: str, key: str) -> Fetched: ...
 
     async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
-                         reply_markup: Optional[InlineKeyboardMarkup] = None) -> Sent: ...
+                         reply_markup: Optional[dict] = None) -> Sent: ...
 
     async def send_video(self, chat_id: int, path: str, filename: str, caption: Optional[str] = None,
                          width: Optional[int] = None, height: Optional[int] = None,
@@ -90,7 +88,7 @@ class Absent:
         raise Asleep("telegram is not connected")
 
     async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
-                         reply_markup: Optional[InlineKeyboardMarkup] = None) -> Sent:
+                         reply_markup: Optional[dict] = None) -> Sent:
         raise Asleep("telegram is not connected")
 
     async def send_video(self, chat_id: int, path: str, filename: str, caption: Optional[str] = None,

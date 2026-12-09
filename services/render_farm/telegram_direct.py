@@ -138,9 +138,9 @@ class Direct:
         return kept
 
     async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
-                         reply_markup: Optional[types.InlineKeyboardMarkup] = None) -> Sent:
+                         reply_markup: Optional[dict] = None) -> Sent:
         picture = types.BufferedInputFile(png, filename=filename)
-        kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+        kwargs = {"reply_markup": types.InlineKeyboardMarkup.model_validate(reply_markup)} if reply_markup is not None else {}
         message = await self.bot.send_photo(chat_id, picture, **kwargs)
         return Sent(getattr(message, "message_id", 0) or 0)
 

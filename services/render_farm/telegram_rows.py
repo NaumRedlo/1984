@@ -3,8 +3,6 @@ import os
 import time
 from dataclasses import asdict
 from datetime import timedelta
-from aiogram import types
-
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from sqlalchemy import and_, delete, or_, select
@@ -198,10 +196,10 @@ class Rows:
                 pass
 
     async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
-                         reply_markup: Optional[types.InlineKeyboardMarkup] = None) -> Sent:
+                         reply_markup: Optional[dict] = None) -> Sent:
         payload = {"chat": chat_id, "filename": filename}
         if reply_markup is not None:
-            payload["reply_markup"] = reply_markup.model_dump(mode="json", exclude_none=True)
+            payload["reply_markup"] = reply_markup
         answer, _ = await self._ask("send_photo", payload, blob=png)
         return _sent(answer)
 
@@ -291,7 +289,7 @@ class Carrier:
         if markup is None:
             sent = await self._port.send_photo(*photo)
         else:
-            sent = await self._port.send_photo(*photo, reply_markup=types.InlineKeyboardMarkup.model_validate(markup))
+            sent = await self._port.send_photo(*photo, reply_markup=markup)
         return asdict(sent)
 
     async def _send_video(self, task):

@@ -987,11 +987,11 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         from sqlalchemy import select
 
         from db.models.witnessed_play import WitnessedPlay
-        from bot.keyboards.score import score_keyboard
         from services.image import card_renderer
         from services.image.render.recent import build_recent_card_data
         from services.render_farm import witnessed
         from utils.language import get_language
+        from utils.osu.helpers import score_keyboard_data
 
         async with AsyncSessionFactory() as session:
             player = await videos.player_of(session, owner)
@@ -1007,7 +1007,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 lang=lang, card_mode="shared", client=_osu,
             )
             png = (await card_renderer.generate_recent_card_async(data)).getvalue()
-            keyboard = score_keyboard(data["beatmap_id"], data["beatmapset_id"], data["ruleset"], lang)
+            keyboard = score_keyboard_data(data["beatmap_id"], data["beatmapset_id"], data["ruleset"], lang)
             await _telegram.send_photo(chat_id, png, "score.png", reply_markup=keyboard)
         except Exception as exc:
             logger.warning("a witnessed play %s was not sent: %s", row.id, exc, exc_info=True)
