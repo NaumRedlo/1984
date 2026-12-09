@@ -146,67 +146,13 @@ async def build_page_data(
             logger.exception("profile: the Dossier mark was not read")
             base["dossier_mark"] = None
             base["palette"] = None
-        best_pp = None
-        if is_registered and not other_mode:
-            from sqlalchemy import func
-            stmt = (
-                select(func.max(UserBestScore.pp))
-                .where(UserBestScore.player_id == user.player_id)
-            )
-            result = await session.execute(stmt)
-            best_pp = result.scalar()
-        if not best_pp:
-            try:
-                top1 = await osu_api_client.get_user_best_scores(osu_user_id, limit=1, mode=mode)
-                if top1 and isinstance(top1, list) and top1[0].get("pp"):
-                    best_pp = top1[0]["pp"]
-            except Exception:
-                pass
-        base["best_pp"] = best_pp or 0
+        try:
+            api_scores = await osu_api_client.get_user_best_scores(osu_user_id, limit=5, mode=mode)
+        except Exception:
+            logger.debug("Could not load live top scores for %s", osu_user_id, exc_info=True)
+            api_scores = None
 
-        if is_registered and not other_mode:
-            stmt = (
-                select(UserBestScore)
-                .where(UserBestScore.player_id == user.player_id)
-                .order_by(UserBestScore.pp.desc())
-                .limit(5)
-            )
-            result = await session.execute(stmt)
-            scores = result.scalars().all()
-
-            for s in scores:
-                if (not s.beatmapset_id or not s.creator) and s.beatmap_id:
-                    bm = await osu_api_client.get_beatmap(s.beatmap_id)
-                    if bm:
-                        if not s.beatmapset_id and bm.get("beatmapset_id"):
-                            s.beatmapset_id = bm["beatmapset_id"]
-                        beatmapset = bm.get("beatmapset") or {}
-                        if not s.creator and beatmapset.get("creator"):
-                            s.creator = beatmapset["creator"]
-            if scores:
-                await session.commit()
-
-            base["top_scores"] = [
-                {
-                    "rank": s.rank or "F",
-                    "artist": s.artist or "",
-                    "title": s.title or "",
-                    "version": s.version or "",
-                    "pp": s.pp or 0,
-                    "accuracy": s.accuracy or 0,
-                    "max_combo": s.max_combo or 0,
-                    "mods": s.mods or "",
-                    "beatmap_id": s.beatmap_id or 0,
-                    "beatmapset_id": s.beatmapset_id or 0,
-                    "creator": s.creator or "",
-                }
-                for s in scores
-            ]
-        else:
-            try:
-                api_scores = await osu_api_client.get_user_best_scores(osu_user_id, limit=5, mode=mode)
-            except Exception:
-                api_scores = []
+        if api_scores is not None:
             base["top_scores"] = [
                 {
                     "rank": s.get("rank", "F"),
@@ -226,5 +172,32 @@ async def build_page_data(
                 }
                 for s in (api_scores or [])
             ]
+        elif is_registered and not other_mode:
+            stmt = (
+                select(UserBestScore)
+                .where(UserBestScore.player_id == user.player_id)
+                .order_by(UserBestScore.pp.desc())
+                .limit(5)
+            )
+            result = await session.execute(stmt)
+            scores = result.scalars().all()
+
+            base["top_scores"] = [
+                {
+                    "rank": s.rank or "F",
+                    "artist": s.artist or "",
+                    "title": s.title or "",
+                    "version": s.version or "",
+                    "pp": s.pp or 0,
+                    "accuracy": s.accuracy or 0,
+                    "max_combo": s.max_combo or 0,
+                    "mods": s.mods or "",
+                    "beatmap_id": s.beatmap_id or 0,
+                    "beatmapset_id": s.beatmapset_id or 0,
+                    "creator": s.creator or "",
+                }
+                for s in scores
+            ]
+        base["best_pp"] = max((score["pp"] for score in base.get("top_scores", [])), default=0)
 
     return base

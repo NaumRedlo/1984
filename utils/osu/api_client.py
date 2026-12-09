@@ -8,12 +8,8 @@ from urllib.parse import quote
 from collections import Counter, deque
 from collections.abc import Mapping
 
-<<<<<<< upstream
 from config.settings import OSU_CLIENT_ID, OSU_CLIENT_SECRET, OSU_REQUEST_GAP
-=======
-from config.settings import OSU_CLIENT_ID, OSU_CLIENT_SECRET
 from utils.formatting.pp import round_pp
->>>>>>> changes
 from utils.logger import get_logger
 from utils.osu import rulesets, score_client
 from utils.singleflight import SingleFlight

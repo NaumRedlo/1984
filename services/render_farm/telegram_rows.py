@@ -3,6 +3,8 @@ import os
 import time
 from dataclasses import asdict
 from datetime import timedelta
+from aiogram import types
+
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from sqlalchemy import and_, delete, or_, select
@@ -195,8 +197,12 @@ class Rows:
             except OSError:
                 pass
 
-    async def send_photo(self, chat_id: int, png: bytes, filename: str) -> Sent:
-        answer, _ = await self._ask("send_photo", {"chat": chat_id, "filename": filename}, blob=png)
+    async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
+                         reply_markup: Optional[types.InlineKeyboardMarkup] = None) -> Sent:
+        payload = {"chat": chat_id, "filename": filename}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup.model_dump(mode="json", exclude_none=True)
+        answer, _ = await self._ask("send_photo", payload, blob=png)
         return _sent(answer)
 
     async def send_video(self, chat_id: int, path: str, filename: str, caption: Optional[str] = None,
@@ -280,7 +286,12 @@ class Carrier:
 
     async def _send_photo(self, task):
         told = task["payload"]
-        sent = await self._port.send_photo(told["chat"], task["blob"] or b"", told["filename"])
+        photo = (told["chat"], task["blob"] or b"", told["filename"])
+        markup = told.get("reply_markup")
+        if markup is None:
+            sent = await self._port.send_photo(*photo)
+        else:
+            sent = await self._port.send_photo(*photo, reply_markup=types.InlineKeyboardMarkup.model_validate(markup))
         return asdict(sent)
 
     async def _send_video(self, task):

@@ -445,17 +445,13 @@ class RecentCardMixin:
             elif fw > 0:
                 draw.rounded_rectangle((bx0, by, bx0 + fw, by + 6), radius=3, fill=color)
 
-<<<<<<< upstream
-        pp_color = (110, 110, 122) if not is_passed else tint.Plain(TEXT_PRIMARY)
-=======
-        pp_color = TEXT_PRIMARY
+        pp_color = tint.Plain(TEXT_PRIMARY)
         if not is_passed:
             pp_color = (110, 110, 122)
         elif is_ss:
             pp_color = PP_SS
         elif is_fc:
             pp_color = ACCENT_GREEN
->>>>>>> changes
 
         self._text_mid(draw, centers[0], lbl_cy, "PP", f_lbl, TEXT_SECONDARY, align="center")
         self._text_mid(draw, centers[0], val_cy, f"{round_pp(pp)}" if pp else "—", f_val, pp_color, align="center")

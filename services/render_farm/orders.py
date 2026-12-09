@@ -47,11 +47,7 @@ def title_of(head: Header, beatmap: Optional[dict[str, Any]]) -> tuple[str, Opti
     player = head.player or "?"
     return (f"{player} — {song}" if song else player), (int(set_id) if str(set_id or "").isdigit() else None)
 
-<<<<<<< upstream
 async def status_of(job: Job, lang: str) -> str:
-=======
-async def status_of(job: Job, lang: str, bot: Bot) -> str:
->>>>>>> changes
     if job.state is State.CLAIMED:
         progress = job.progress or {}
         total = int(progress.get("total") or 0)
@@ -65,20 +61,9 @@ async def status_of(job: Job, lang: str, bot: Bot) -> str:
         if total > 0 and stage == "drawing":
             share = min(100, int(done * 100 / total))
             left = float(progress.get("seconds_left") or 0.0)
-<<<<<<< upstream
             return t("farm.drawing", lang, title=job.title, worker=worker, share=share, left=_clock(left))
         return t("farm.preparing", lang, title=job.title, worker=worker)
     workers = await roster.taking_anywhere()
-=======
-            return t("farm.drawing", lang, title=job.title, worker=job.worker_name or "?", share=share, left=_clock(left))
-        return t("farm.preparing", lang, title=job.title, worker=job.worker_name or "?")
-    if job.worker_chat_id is None:
-        workers = roster.taking()
-    else:
-        owners = {worker.owner for worker in roster.here() if worker.take and worker.owner}
-        eligible = {owner for owner in owners if await members.is_member(bot, job.worker_chat_id, owner)}
-        workers = sum(1 for worker in roster.here() if worker.take and worker.owner in eligible)
->>>>>>> changes
     if workers == 0:
         return t("farm.waiting_alone", lang, title=job.title, minutes=int(settings.RENDER_GIVE_UP // 60))
     return t("farm.waiting", lang, title=job.title, ahead=await queue.ahead_of(job), workers=workers)
@@ -147,7 +132,6 @@ async def order(bot: Bot, message: types.Message, person: types.User, fetch, lan
         if not _receiving[person.id]:
             del _receiving[person.id]
 
-<<<<<<< upstream
 async def _order(bot: Bot, message: types.Message, person: types.User, fetch, lang: str, osu_api_client=None, missing: str = "farm.unreadable",
                  detail: Optional[dict[str, Any]] = None) -> None:
     detail = detail if detail is not None else {}
@@ -155,10 +139,7 @@ async def _order(bot: Bot, message: types.Message, person: types.User, fetch, la
     if message.chat.type == "private" and not await members.shares_a_group(bot, person.id):
         await refuse(message, person, lang, "farm.members_only", "intake", "shares no group with the bot", detail=detail)
         return
-=======
-async def _order(bot: Bot, message: types.Message, person: types.User, fetch, lang: str, osu_api_client=None, missing: str = "farm.unreadable") -> None:
     worker_chat_id = None
->>>>>>> changes
     async with AsyncSessionFactory() as session:
         if message.chat.type == "private":
             worker_chat_id = await get_dm_tenant(session, person.id)
@@ -212,24 +193,16 @@ async def _order(bot: Bot, message: types.Message, person: types.User, fetch, la
         beatmapset = (beatmap or {}).get("beatmapset") or {}
         song = " - ".join(part for part in (str(beatmapset.get("artist") or "").strip(), str(beatmapset.get("title") or "").strip()) if part)
         meta = {"player": head.player, "song": song, "version": str((beatmap or {}).get("version") or ""), "map_hash": head.beatmap_md5}
-<<<<<<< upstream
         job = await queue.offer(path, title, beatmap_md5=head.beatmap_md5, beatmapset_id=set_id, skin=skin,
                                 requester=person.id, chat_id=message.chat.id, in_app=in_app, video_meta=meta,
-                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin, person.id), followed=True)
+                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin, person.id),
+                                followed=True, worker_chat_id=worker_chat_id)
         if head.mode == 3:
             await message.reply(t("farm.mania_note", lang))
         status = await message.reply(await status_of(job, lang))
         await queue.note(job.id, {"chat": message.chat.id, "asked": getattr(message, "message_id", None),
                                   "status": getattr(status, "message_id", None), "lang": lang, "workdir": workdir})
         _following.add(job.id)
-=======
-        job = queue.offer(path, title, beatmap_md5=head.beatmap_md5, beatmapset_id=set_id, skin=skin,
-                          requester=person.id, chat_id=message.chat.id, in_app=in_app, video_meta=meta,
-                          ruleset=head.mode, worker_chat_id=worker_chat_id)
-        if head.mode == 3:
-            await message.reply(t("farm.mania_note", lang))
-        status = await message.reply(await status_of(job, lang, bot))
->>>>>>> changes
         asyncio.create_task(follow(bot, job, message, status, lang, workdir))
         handed = True
     finally:
@@ -254,11 +227,7 @@ async def follow(bot: Bot, job: Job, asked: types.Message, status: types.Message
                     break
             else:
                 unclaimed_since = None
-<<<<<<< upstream
             fresh = await status_of(job, lang)
-=======
-            fresh = await status_of(job, lang, bot)
->>>>>>> changes
             if fresh != said and now - edited >= EDIT_EVERY:
                 try:
                     await status.edit_text(fresh)

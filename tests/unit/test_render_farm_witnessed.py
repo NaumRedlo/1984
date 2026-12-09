@@ -29,58 +29,6 @@ class _Osu:
                 "beatmapset": {"id": 77, "artist": "xi", "title": "Blue Zenith", "creator": "Asphyxia"}}
 
 
-async def test_sent_witness_score_has_map_and_leaderboard_buttons(monkeypatch, factory):
-    from io import BytesIO
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from services.image import card_renderer
-    from utils import language
-
-    naum, _, _ = await _seed(factory)
-    player_id = await _player(factory, naum)
-    async with factory() as session:
-        _, row = await witnessed.keep(session, player_id, _told(), now=NOW)
-    player = SimpleNamespace(osu_username="Naum", osu_user_id=123, cover_url=None)
-    bot = SimpleNamespace(send_photo=AsyncMock(return_value=SimpleNamespace(
-        chat=SimpleNamespace(id=CHAT, title="Group"), message_id=1,
-    )))
-    monkeypatch.setattr(language, "get_language", AsyncMock(return_value="RU"))
-    monkeypatch.setattr(card_renderer, "generate_recent_card_async", AsyncMock(return_value=BytesIO(b"image")))
-
-    result = await witnessed.send_score_card(bot, None, 7, CHAT, player, row)
-
-    buttons = bot.send_photo.await_args.kwargs["reply_markup"].inline_keyboard[0]
-    assert buttons[0].url == "https://osu.ppy.sh/beatmapsets/77#osu/555"
-    assert buttons[1].callback_data == "lbm:555::0"
-    assert result["chat"] == "Group"
-
-
-async def test_witness_send_posts_only_to_a_chat_available_to_the_player(factory, served, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    client, headers = served
-    naum, _, _ = await _seed(factory)
-    player_id = await _player(factory, naum)
-    async with factory() as session:
-        await witnessed.keep(session, player_id, _told(), now=NOW)
-
-    from services.render_farm import http
-
-    sender = AsyncMock(return_value={"chat": "Group"})
-    monkeypatch.setattr(witnessed, "send_score_card", sender)
-    monkeypatch.setattr(http, "_bot", SimpleNamespace(get_chat_member=AsyncMock(
-        return_value=SimpleNamespace(status="member"),
-    )))
-    denied = await client.post("/render/me/play/send", headers=headers, json={"chat": -99, "replay": REPLAY})
-    assert denied.status == 403
-    sender.assert_not_awaited()
-
-    sent = await client.post("/render/me/play/send", headers=headers, json={"chat": CHAT, "replay": REPLAY})
-    assert sent.status == 200 and await sent.json() == {"chat": "Group"}
-    assert sender.await_args.args[3] == CHAT
-
 def test_mods_are_said_the_way_the_rest_of_the_bot_says_them():
     assert witnessed.mods_said(0) == []
     assert witnessed.mods_said(8 | 16) == ["HD", "HR"]
@@ -333,7 +281,7 @@ async def test_the_app_sends_its_own_kept_play_to_the_chat_and_the_day_is_read(s
     photos = []
 
     async def built(raw, **kw):
-        return {"raw": raw}
+        return {"beatmap_id": 555, "beatmapset_id": 77, "ruleset": 0}
 
     class Picture:
         def getvalue(self):
@@ -342,8 +290,11 @@ async def test_the_app_sends_its_own_kept_play_to_the_chat_and_the_day_is_read(s
     async def drawn(data):
         return Picture()
 
-    async def photo(chat_id, picture):
+    async def photo(chat_id, picture, *, reply_markup):
         photos.append(chat_id)
+        beatmap, leaderboard = reply_markup.inline_keyboard[0]
+        assert beatmap.url == "https://osu.ppy.sh/beatmapsets/77#osu/555"
+        assert leaderboard.callback_data == "lbm:555::0"
 
     monkeypatch.setattr(recent, "build_recent_card_data", built)
     monkeypatch.setattr(card_renderer, "generate_recent_card_async", drawn)

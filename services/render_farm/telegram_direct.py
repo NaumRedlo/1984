@@ -137,8 +137,11 @@ class Direct:
             raise
         return kept
 
-    async def send_photo(self, chat_id: int, png: bytes, filename: str) -> Sent:
-        message = await self.bot.send_photo(chat_id, types.BufferedInputFile(png, filename=filename))
+    async def send_photo(self, chat_id: int, png: bytes, filename: str, *,
+                         reply_markup: Optional[types.InlineKeyboardMarkup] = None) -> Sent:
+        picture = types.BufferedInputFile(png, filename=filename)
+        kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+        message = await self.bot.send_photo(chat_id, picture, **kwargs)
         return Sent(getattr(message, "message_id", 0) or 0)
 
     async def send_video(self, chat_id: int, path: str, filename: str, caption: Optional[str] = None,

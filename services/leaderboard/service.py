@@ -703,15 +703,11 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
     map_version = beatmap.get("version", "Unknown")
 
     rank_by_score = _ranks_by_score(beatmap.get("status"))
-<<<<<<< upstream
-    metric_col = UserMapAttempt.score if rank_by_score else UserMapAttempt.pp
-    counted = UserMapAttempt.passed.is_not(False)
-=======
     score_col = UserMapAttempt.client_score if client is not None else UserMapAttempt.score
     if rank_by_score and client is not None:
         in_mode = and_(in_mode, score_col.is_not(None))
     metric_col = score_col if rank_by_score else UserMapAttempt.pp
->>>>>>> changes
+    counted = UserMapAttempt.passed.is_not(False)
 
     best_metric_sq = (
         select(
