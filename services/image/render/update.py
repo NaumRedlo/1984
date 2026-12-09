@@ -12,6 +12,7 @@ from services.image.render.profile import (
 from services.image.render.recent import _ruleset_icon
 from services.image.render.top_plays import ROW_CORNER_R
 from services.image.utils import cover_center_crop, load_icon
+from utils.formatting.pp import round_pp
 from utils.osu import rulesets
 
 UP_W = 820
@@ -120,7 +121,7 @@ class UpdateCardMixin:
         now = data.get("now") or {}
         delta = data.get("delta") or {}
         cols = [
-            (S["pp"], f"{_sp(int(round(now.get('pp') or 0)))}pp", delta.get("pp", 0.0), 1, "pp"),
+            (S["pp"], f"{_sp(round_pp(now.get('pp') or 0))}pp", delta.get("pp", 0.0), 1, "pp"),
             (S["rank"], f"#{_sp(now['global_rank'])}" if now.get("global_rank") else "—", delta.get("global_rank", 0), 0, ""),
             (S["country"], f"#{_sp(now['country_rank'])}" if now.get("country_rank") else "—", delta.get("country_rank", 0), 0, ""),
             (S["acc"], f"{(now.get('accuracy') or 0):.2f}%", delta.get("accuracy", 0.0), 2, "%"),

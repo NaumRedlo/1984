@@ -9,6 +9,7 @@ from db.models.user import User
 from db.models.map_attempt import UserMapAttempt
 from db.database import get_db_session
 from services.refresh import refresh_user, is_stale, STALE_THRESHOLD
+from utils.formatting.pp import round_pp
 from utils.i18n import t
 from utils.osu import rulesets
 from utils.osu.mod_utils import NEUTRAL_MODS, mod_tokens, mods_hardness
@@ -497,15 +498,14 @@ async def _sync_beatmap_scores(session, osu_api_client, beatmap_id: int, chat_id
         except Exception:
             pass
 
-    await _sync_remaining_user_scores(session, osu_api_client, beatmap_id, chat_id, skip_osu_ids=set(scores_by_user.keys()), known=known,
-                                      mode=mode)
+    await _sync_remaining_user_scores(session, osu_api_client, beatmap_id, chat_id, known=known, mode=mode)
 
     try:
         await session.commit()
     except Exception:
         await session.rollback()
 
-async def _sync_remaining_user_scores(session, osu_api_client, beatmap_id: int, chat_id: int, skip_osu_ids: set = None,
+async def _sync_remaining_user_scores(session, osu_api_client, beatmap_id: int, chat_id: int,
                                       known: Optional[dict] = None, mode: Optional[str] = None) -> None:
     from services.oauth.token_manager import get_valid_token
     from db.models.oauth_token import OAuthToken
@@ -518,8 +518,6 @@ async def _sync_remaining_user_scores(session, osu_api_client, beatmap_id: int, 
     all_users = (await session.execute(stmt)).scalars().all()
 
     for user_model in all_users:
-        if skip_osu_ids and user_model.osu_user_id in skip_osu_ids:
-            continue
         try:
             token = None
             if user_model.telegram_id in oauth_tg_ids:
@@ -621,12 +619,13 @@ def _map_average(rows: list[dict[str, Any]], rank_by_score: bool) -> str:
     return f"{sum(float(r.get('pp') or 0) for r in rows) / len(rows):.1f} PP"
 
 async def _map_record_history(session, beatmap_id: int, chat_id: int, *,
-                              rank_by_score: bool, limit: int = 6, in_mode=True) -> list[dict[str, Any]]:
+                              rank_by_score: bool, limit: int = 6, in_mode=True,
+                              score_col=UserMapAttempt.score) -> list[dict[str, Any]]:
     played = func.coalesce(UserMapAttempt.played_at, UserMapAttempt.created_at)
     result = await session.execute(
         select(
             User.osu_username, User.avatar_url, User.avatar_data,
-            UserMapAttempt.pp, UserMapAttempt.pp_estimated, UserMapAttempt.score, played.label("at"),
+            UserMapAttempt.pp, UserMapAttempt.pp_estimated, score_col, played.label("at"),
         )
         .join(UserMapAttempt, UserMapAttempt.player_id == User.player_id)
         .where(
@@ -672,7 +671,7 @@ def played_in(beatmap: dict, wanted: Optional[int]) -> int:
     return wanted if native == 0 and wanted in rulesets.RULESETS else native
 
 async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_id: int, *, sync: bool = True,
-                                ruleset: Optional[int] = None) -> MapLeaderboardResult:
+                                ruleset: Optional[int] = None, client: Optional[str] = None) -> MapLeaderboardResult:
     beatmap: Optional[dict[str, Any]] = await osu_api_client.get_beatmap(beatmap_id)
     beatmap = beatmap or {}
     ruleset = played_in(beatmap, ruleset)
@@ -682,6 +681,8 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
     in_mode = UserMapAttempt.ruleset == ruleset
     if ruleset == native:
         in_mode = or_(in_mode, UserMapAttempt.ruleset.is_(None))
+    if client is not None:
+        in_mode = and_(in_mode, UserMapAttempt.score_client == client)
 
     stats_stmt = (
         select(
@@ -702,8 +703,15 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
     map_version = beatmap.get("version", "Unknown")
 
     rank_by_score = _ranks_by_score(beatmap.get("status"))
+<<<<<<< upstream
     metric_col = UserMapAttempt.score if rank_by_score else UserMapAttempt.pp
     counted = UserMapAttempt.passed.is_not(False)
+=======
+    score_col = UserMapAttempt.client_score if client is not None else UserMapAttempt.score
+    if rank_by_score and client is not None:
+        in_mode = and_(in_mode, score_col.is_not(None))
+    metric_col = score_col if rank_by_score else UserMapAttempt.pp
+>>>>>>> changes
 
     best_metric_sq = (
         select(
@@ -735,7 +743,7 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
             User,
             UserMapAttempt.pp,
             UserMapAttempt.pp_estimated,
-            UserMapAttempt.score,
+            score_col,
             UserMapAttempt.accuracy,
             UserMapAttempt.max_combo,
             UserMapAttempt.rank,
@@ -754,7 +762,7 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
         pp_f = float(pp_estimated if estimated else pp or 0)
         score_i = int(score or 0)
 
-        primary_str = f"{score_i:,}" if rank_by_score else f"{pp_f:.0f}pp"
+        primary_str = f"{score_i:,}" if rank_by_score else f"{round_pp(pp_f)}pp"
         rows.append({
             "position": position,
             "country": user.country or "XX",
@@ -800,6 +808,7 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
         "mapper_id": beatmapset.get("user_id", 0),
         "star_rating": stars or 0.0,
         "ruleset": ruleset,
+        "score_client": client,
         "bpm": beatmap.get("bpm", 0.0) or 0.0,
         "total_length": beatmap.get("total_length", 0) or 0,
         "beatmap_status": beatmap.get("status", ""),
@@ -812,7 +821,7 @@ async def build_map_leaderboard(session, osu_api_client, beatmap_id: int, chat_i
         "titles": _map_titles(rows, rank_by_score, stars),
         "average": _map_average(rows, rank_by_score),
         "history": await _map_record_history(
-            session, beatmap_id, chat_id, rank_by_score=rank_by_score, in_mode=in_mode
+            session, beatmap_id, chat_id, rank_by_score=rank_by_score, in_mode=in_mode, score_col=score_col
         ),
         "updated": datetime.now(timezone.utc).strftime("%d.%m.%Y • %H:%M"),
     }

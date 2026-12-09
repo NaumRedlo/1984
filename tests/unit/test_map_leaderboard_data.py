@@ -153,6 +153,56 @@ async def test_a_map_nobody_has_played_has_no_history(factory):
     async with factory() as session:
         assert await _map_record_history(session, MAP, CHAT, rank_by_score=False) == []
 
+
+async def test_stable_and_lazer_boards_use_their_own_score_scale(factory, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from services.leaderboard.service import build_map_leaderboard
+    from utils.osu.api_client import OsuApiClient
+
+    api = OsuApiClient.__new__(OsuApiClient)
+    monkeypatch.setattr(api, "effective_sr", AsyncMock(return_value=None))
+    monkeypatch.setattr(api, "_fill_ranked_dates_quietly", AsyncMock())
+    beatmap = {"id": MAP, "version": "Extra", "status": "loved"}
+    monkeypatch.setattr(api, "get_beatmap", AsyncMock(return_value=beatmap))
+    async with factory() as session:
+        user = User(chat_id=CHAT, telegram_id=1, osu_user_id=2, osu_username="A")
+        session.add(user)
+        await session.flush()
+        await api.sync_user_map_attempts(user, session, [
+            {"id": 1, "beatmap": beatmap, "total_score": 850_000, "legacy_total_score": 12_000_000, "legacy_score_id": 81},
+            {"id": 2, "beatmap": beatmap, "total_score": 970_000, "legacy_total_score": 17_000_000, "build_id": 21},
+            {"id": 3, "beatmap": beatmap, "total_score": 25_000_000},
+        ])
+        await session.commit()
+        stable = await build_map_leaderboard(session, api, MAP, CHAT, sync=False, client="stable")
+        lazer = await build_map_leaderboard(session, api, MAP, CHAT, sync=False, client="lazer")
+    assert [row["score"] for row in stable.rows] == [12_000_000]
+    assert [row["score"] for row in lazer.rows] == [970_000]
+    assert [row["score"] for row in stable.data["history"]] == [12_000_000]
+    assert [row["score"] for row in lazer.data["history"]] == [970_000]
+    assert stable.data["total_plays"] == lazer.data["total_plays"] == 1
+
+
+async def test_map_board_default_is_saved_per_account_and_carried_by_pagination(factory, monkeypatch):
+    import db.database
+    from bot.handlers.leaderboard.handlers import _build_lbm_keyboard
+    from utils.osu import score_client
+
+    monkeypatch.setattr(db.database, "AsyncSessionFactory", factory)
+    async with factory() as session:
+        await _seed(session, [("A", 500.0, 1)])
+
+    assert await score_client.preferred(1001) == "stable"
+    assert await score_client.prefer(1001, "lazer")
+    assert await score_client.preferred(1001) == "lazer"
+    assert await score_client.preferred(1234) == "stable"
+    buttons = _build_lbm_keyboard(MAP, 2, 1, 3, ruleset=3, client="lazer").inline_keyboard
+    assert [button.callback_data for button in buttons[0]] == [
+        f"lbm:{MAP}:0:3:lazer", "lbm:noop", f"lbm:{MAP}:2:3:lazer",
+    ]
+    assert buttons[1][0].callback_data == f"lbm:{MAP}:0:3:stable"
+
 async def test_a_row_carries_the_day_it_was_played_and_its_stars_with_mods(factory):
     from services.leaderboard.service import build_map_leaderboard
 

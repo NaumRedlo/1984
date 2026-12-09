@@ -287,6 +287,72 @@ async def unconfirmed(session, players: list[int], attempts: list, *, most: int,
     )).scalars().all()
     return [row for row in rows if not any(same_play(row, attempt) for attempt in attempts)]
 
+async def send_score_card(bot, osu, telegram_id, chat_id, player, row: WitnessedPlay) -> dict:
+    from aiogram.types import BufferedInputFile
+
+    from bot.keyboards.score import score_keyboard
+    from services.image import card_renderer
+    from services.image.render.recent import build_recent_card_data
+    from utils.language import get_language
+    from utils.osu.helpers import remember_message_context
+
+    known = await _facts(osu, row.beatmap_id, row.beatmap_md5)
+    map_data = {
+        "id": row.beatmap_id or 0, "checksum": row.beatmap_md5, "version": row.version or "",
+        "difficulty_rating": row.star_rating, "bpm": row.bpm, "total_length": row.length,
+        "max_combo": row.map_max_combo, "status": row.status,
+        **(known or {}),
+    }
+    mapset = {
+        "id": row.beatmapset_id or map_data.get("beatmapset_id") or 0,
+        "artist": row.artist or "", "title": row.title or "", "creator": row.creator or "",
+        **(map_data.get("beatmapset") or {}),
+    }
+    raw = {
+        "beatmap": map_data, "beatmapset": mapset, "accuracy": row.accuracy / 100,
+        "passed": row.passed, "rank": row.rank, "pp": row.pp_estimated, "max_combo": row.max_combo,
+        "mods": (row.mods or "").split(",") if row.mods else [],
+        "legacy_score_id": True, "legacy_total_score": row.score,
+        "statistics": {"great": row.count_300, "ok": row.count_100, "meh": row.count_50, "miss": row.count_miss},
+    }
+    if osu is not None and row.beatmap_id and player.osu_user_id:
+        try:
+            recent = await osu.get_user_recent_scores(player.osu_user_id, limit=20, mode="osu")
+            for score in recent:
+                timestamp = score.get("ended_at") or score.get("created_at") or ""
+                try:
+                    played = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if (
+                    (score.get("beatmap") or {}).get("id") == row.beatmap_id
+                    and row.score > 0
+                    and row.score in (score.get("legacy_total_score"), score.get("score"), score.get("total_score"))
+                    and abs(played.replace(tzinfo=None) - row.played_at.replace(tzinfo=None)) <= timedelta(minutes=10)
+                ):
+                    raw = {**score, "beatmap": {**map_data, **(score.get("beatmap") or {})},
+                           "beatmapset": {**mapset, **(score.get("beatmapset") or {})}}
+                    break
+        except Exception:
+            logger.debug("Could not match witnessed play %s to osu!", row.id, exc_info=True)
+    lang = (await get_language(telegram_id)).lower()
+    data = await build_recent_card_data(
+        raw, username=player.osu_username, player_id=player.osu_user_id,
+        player_cover_url=player.cover_url or "", lang=lang, card_mode="shared", client=osu,
+    )
+    photo = await card_renderer.generate_recent_card_async(data)
+    sent = await bot.send_photo(
+        chat_id, BufferedInputFile(photo.getvalue(), filename="score.png"),
+        reply_markup=score_keyboard(data["beatmap_id"], data["beatmapset_id"], data["ruleset"], lang),
+    )
+    remember_message_context(sent.chat.id, sent.message_id, data)
+    return {
+        "chat": sent.chat.title or str(sent.chat.id), "title": data["title"],
+        "player": data["username"], "mods": data["mods"], "pp": data["pp"],
+        "accuracy": data["accuracy"], "grade": data["rank_grade"],
+    }
+
+
 def said(row: WitnessedPlay) -> dict[str, Any]:
     from services.render_farm.community import mods_of, grade_of as shown_grade, stamp
 

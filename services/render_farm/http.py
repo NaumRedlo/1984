@@ -281,6 +281,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             return web.Response(status=204)
         told = said.get("rulesets")
         rulesets = frozenset({0} | {r for r in told if isinstance(r, int) and not isinstance(r, bool) and 0 <= r <= 3}) if isinstance(told, list) else frozenset({0})
+<<<<<<< upstream
         wait = said.get("wait")
         wait = min(float(wait), CLAIM_WAIT_MOST) if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0 else 0.0
         until = asyncio.get_running_loop().time() + wait
@@ -298,6 +299,21 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 await asyncio.wait_for(arrival.wait(), left)
             except asyncio.TimeoutError:
                 pass
+=======
+        scoped_chats = {
+            job.worker_chat_id for job in line.waiting()
+            if job.worker_chat_id is not None and job.ruleset in rulesets
+        }
+        worker_chats = set()
+        if scoped_chats:
+            owner = await _who(request)
+            if owner and owner.telegram_id:
+                who.hello(key, _worker(request)[:128], owner.telegram_id, take=take)
+                for chat_id in scoped_chats:
+                    if await members.is_member(_bot, chat_id, owner.telegram_id):
+                        worker_chats.add(chat_id)
+        job = line.claim(key, _worker(request)[:128], rulesets=rulesets, worker_chats=frozenset(worker_chats))
+>>>>>>> changes
         if job is None:
             return web.Response(status=204)
         handed = job.handed()
@@ -946,6 +962,7 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 live_tracker.nudge(int(osu_user_id))
         return web.json_response({"kept": verdict == witnessed.KEPT, "play": row.id if row is not None else None}, status=201 if verdict == witnessed.KEPT else 200)
 
+<<<<<<< upstream
     async def witnessed_day(request: web.Request) -> web.Response:
         bad = await guard(request)
         if bad:
@@ -1011,6 +1028,54 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         return web.json_response({"chat": title, "title": " ".join(part for part in (row.title or "", f"[{row.version}]" if row.version else "") if part),
                                   "player": name, "mods": mods, "pp": float(raw.get("pp") or 0.0), "accuracy": round(float(raw.get("accuracy") or 0.0) * 100, 2),
                                   "grade": str(raw.get("rank") or row.rank or "F")})
+=======
+    async def send_witnessed_play(request: web.Request) -> web.Response:
+        owner, bad = await asking(request)
+        if bad:
+            return bad
+        if not owner.telegram_id or _bot is None:
+            return web.json_response({"error": "Telegram unavailable"}, status=403)
+        from sqlalchemy import select
+
+        from db.database import AsyncSessionFactory
+        from db.models.witnessed_play import WitnessedPlay
+        from services.render_farm.witnessed import send_score_card
+        from utils.tenant import get_dm_tenant
+
+        told = await _json_object(request)
+        replay_hash = told.get("replay")
+        if not isinstance(replay_hash, str) or len(replay_hash) != 32:
+            return web.json_response({"error": "bad replay"}, status=400)
+        chat_id = told.get("chat")
+        if chat_id is not None and (type(chat_id) is not int or not -(1 << 63) < chat_id < (1 << 63)):
+            return web.json_response({"error": "bad chat"}, status=400)
+        groups = await members.groups_of(owner.telegram_id)
+        async with AsyncSessionFactory() as session:
+            player = await videos.player_of(session, owner)
+            if player is None:
+                return web.json_response({"error": "not registered"}, status=404)
+            row = await session.scalar(select(WitnessedPlay).where(
+                WitnessedPlay.player_id == player.id, WitnessedPlay.replay_hash == replay_hash.lower(),
+            ))
+            if row is None:
+                return web.json_response({"error": "no play"}, status=404)
+            if chat_id is None:
+                pinned = await get_dm_tenant(session, owner.telegram_id)
+                for group in dict.fromkeys([player.pinned_chat_id, pinned, *groups]):
+                    if group in groups and await _member(group, owner.telegram_id):
+                        chat_id = group
+                        break
+                if chat_id is None:
+                    return web.json_response({"error": "no group"}, status=403)
+            if chat_id != owner.telegram_id and (chat_id not in groups or not await _member(chat_id, owner.telegram_id)):
+                return web.json_response({"error": "no access to chat"}, status=403)
+        try:
+            result = await send_score_card(_bot, _osu, owner.telegram_id, chat_id, player, row)
+        except Exception:
+            logger.exception("Could not send witnessed play %s", row.id)
+            return web.json_response({"error": "could not send play"}, status=502)
+        return web.json_response(result)
+>>>>>>> changes
 
     async def witness_session(request: web.Request) -> web.Response:
         bad = await guard(request)
@@ -1722,8 +1787,12 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         web.post("/render/me/played", played),
         web.post("/render/me/presence", presence),
         web.post("/render/me/play", witnessed_play),
+<<<<<<< upstream
         web.get("/render/me/day", witnessed_day),
         web.post("/render/me/play/send", witnessed_send),
+=======
+        web.post("/render/me/play/send", send_witnessed_play),
+>>>>>>> changes
         web.post("/render/me/session", witness_session),
         web.post("/render/me/history", local_history),
         web.get("/render/me/friends", friends),

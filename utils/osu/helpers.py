@@ -15,6 +15,12 @@ _community_stats_cache: dict = {}
 _community_stats_ts: float = 0.0
 _COMMUNITY_STATS_TTL = 300
 
+def reported_full_combo(score: dict) -> bool | None:
+    for key in ("is_perfect_combo", "legacy_perfect", "perfect"):
+        if score.get(key) is not None:
+            return bool(score[key])
+    return None
+
 def remember_message_context(chat_id: int, message_id: int, context: Dict[str, Any]) -> None:
     _RECENT_CARD_CONTEXT[(chat_id, message_id)] = context
 

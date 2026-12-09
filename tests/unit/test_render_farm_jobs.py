@@ -278,6 +278,7 @@ async def test_the_status_says_where_the_job_stands(monkeypatch):
     who = Roster()
     monkeypatch.setattr(orders, "queue", line)
     monkeypatch.setattr(orders, "roster", who)
+<<<<<<< upstream
     job = await line.offer("a.osr", "NaumRedlo — Bluenation", beatmap_md5=HASH)
     assert "подождёт" in await orders.status_of(job, "ru")
     who.hello("k", "MacBook")
@@ -286,6 +287,16 @@ async def test_the_status_says_where_the_job_stands(monkeypatch):
     assert "Подготовка" in await orders.status_of(job, "ru")
     await line.heartbeat(job.id, "k", {"stage": "drawing", "done": 25, "total": 100, "seconds_left": 75})
     assert "25%" in await orders.status_of(job, "ru") and "1:15" in await orders.status_of(job, "ru")
+=======
+    job = line.offer("a.osr", "NaumRedlo — Bluenation", beatmap_md5=HASH)
+    assert "подождёт" in await orders.status_of(job, "ru", None)
+    who.hello("k", "MacBook")
+    assert "впереди: 0" in await orders.status_of(job, "ru", None)
+    line.claim("k", "MacBook")
+    assert "готовит карту" in await orders.status_of(job, "ru", None)
+    line.heartbeat(job.id, "k", {"stage": "drawing", "done": 25, "total": 100, "seconds_left": 75})
+    assert "25%" in await orders.status_of(job, "ru", None) and "1:15" in await orders.status_of(job, "ru", None)
+>>>>>>> changes
 
 
 @pytest_asyncio.fixture
@@ -347,6 +358,27 @@ async def test_simultaneous_uploads_reserve_capacity_before_download(replay_send
     assert not orders._receiving
 
 
+async def test_dm_upload_uses_selected_group_but_keeps_private_delivery(replay_sender, monkeypatch):
+    from services.render_farm import members
+
+    bot, message, line, paths = replay_sender
+    bot.id = 1
+    message.chat = SimpleNamespace(id=777, type="private")
+    group = AsyncMock(side_effect=[None, -42])
+    membership = AsyncMock(return_value=True)
+    monkeypatch.setattr(orders, "get_dm_tenant", group)
+    monkeypatch.setattr(members, "is_member", membership)
+
+    await orders.take(bot, message, "ru")
+    bot.download.assert_not_awaited()
+
+    await orders.take(bot, message, "ru")
+    job = line.waiting()[0]
+    assert (job.worker_chat_id, job.chat_id) == (-42, 777)
+    membership.assert_any_await(bot, -42, 1)
+    membership.assert_any_await(bot, -42, 777)
+
+
 @pytest.mark.parametrize("error", [OSError("failed"), asyncio.CancelledError()])
 async def test_failed_download_frees_reservation_and_removes_temporary_file(replay_sender, error):
     bot, message, line, paths = replay_sender
@@ -396,6 +428,7 @@ async def test_failure_after_download_frees_reservation_and_cleans_up(replay_sen
 async def test_a_mania_replay_waits_for_a_worker_that_draws_mania():
     from services.render_farm.queue import RenderQueue
     line = RenderQueue()
+<<<<<<< upstream
     mania = await line.offer("mania.osr", "Keys", beatmap_md5="a" * 32, ruleset=3, now=1.0)
     osu = await line.offer("osu.osr", "Circles", beatmap_md5="b" * 32, now=2.0)
     assert await line.claim("old", now=3.0) is osu, "a worker that names no rulesets is given osu! only"
@@ -600,3 +633,46 @@ async def test_a_paired_device_renders_for_its_owners_chats_and_no_others(farm, 
     finally:
         invites.forget(invites.digest("member-app"))
         invites.forget(invites.digest("outsider-app"))
+=======
+    mania = line.offer("mania.osr", "Keys", beatmap_md5="a" * 32, ruleset=3, now=1.0)
+    osu = line.offer("osu.osr", "Circles", beatmap_md5="b" * 32, now=2.0)
+    assert line.claim("old", now=3.0) is osu, "a worker that names no rulesets is given osu! only"
+    assert line.claim("old", now=3.0) is None
+    assert line.claim("new", now=3.0, rulesets=frozenset({0, 3})) is mania
+
+
+def test_private_replay_is_reserved_for_workers_from_selected_group():
+    line = RenderQueue()
+    private = line.offer("dm.osr", "Private", beatmap_md5=HASH, chat_id=777, worker_chat_id=-42, now=1)
+    public = line.offer("group.osr", "Public", beatmap_md5=HASH, chat_id=-42, now=2)
+
+    assert line.claim("worker-other", now=3, worker_chats=frozenset({-43})) is public
+    assert line.claim("anonymous", now=3) is None
+    assert line.claim("worker-in-group", now=3, worker_chats=frozenset({-42})) is private
+    assert private.chat_id == 777
+
+
+async def test_claim_checks_telegram_membership_for_private_replays(monkeypatch):
+    from services.render_farm import members
+
+    queue = RenderQueue()
+    private = queue.offer("dm.osr", "Private", beatmap_md5=HASH, chat_id=777, worker_chat_id=-42)
+    invites.remember("outside", invites.Owner(100, "Outside"))
+    invites.remember("inside", invites.Owner(200, "Inside"))
+    check = AsyncMock(side_effect=lambda bot, chat, user: chat == -42 and user == 200)
+    monkeypatch.setattr(members, "is_member", check)
+    app = web.Application()
+    app.add_routes(farm_http.make_routes(queue, Roster()))
+
+    async with TestClient(TestServer(app)) as client:
+        outside = await client.post("/render/claim", headers={
+            "Authorization": "Bearer outside", "X-Render-Worker": "other",
+        })
+        assert outside.status == 204
+        inside = await client.post("/render/claim", headers={
+            "Authorization": "Bearer inside", "X-Render-Worker": "member",
+        })
+        assert inside.status == 200
+        assert (await inside.json())["id"] == private.id
+        assert check.await_count == 2
+>>>>>>> changes

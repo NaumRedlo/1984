@@ -8,6 +8,7 @@ from services.image.constants import TEXT_SECONDARY, status_colours
 from services.image import legibility
 from services.image.utils import download_image, cover_center_crop, load_icon, tint_icon
 from services.image.render.recent import _sr_color
+from utils.formatting.pp import round_pp
 from utils.formatting.text import format_length
 
 def _white_icon(icon):
@@ -245,7 +246,7 @@ class MapCardMixin:
         for pct, bracket_pp in items:
             is_custom = pct == active_pct
             pct_txt = f"{accuracy:.1f}%" if is_custom else f"{pct:.0f}%"
-            show_pp = f"{(pp if is_custom else bracket_pp):.0f}pp"
+            show_pp = f"{round_pp(pp if is_custom else bracket_pp)}pp"
             y0, y1 = int(ry), int(ry + row_h)
             cy = (y0 + y1) // 2
             draw = ImageDraw.Draw(img)

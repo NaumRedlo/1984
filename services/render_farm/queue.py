@@ -121,6 +121,7 @@ class Job:
     in_app: bool = False
     video_meta: Optional[dict[str, Any]] = None
     ruleset: int = 0
+<<<<<<< upstream
     leaderboard: list[dict[str, Any]] = field(default_factory=list)
     troubles: list[str] = field(default_factory=list)
     requester_player: Optional[int] = None
@@ -134,6 +135,9 @@ class Job:
 
     def served_by(self, worker: "Serves") -> bool:
         return self.belongs_to(worker.telegram_id, worker.player_id) or (self.chat_id < 0 and self.chat_id in worker.chats)
+=======
+    worker_chat_id: Optional[int] = None
+>>>>>>> changes
 
     def handed(self) -> dict[str, Any]:
         skin = None
@@ -188,6 +192,7 @@ def _leftovers(row: RenderJob) -> None:
 
 class RenderQueue:
     def __init__(self) -> None:
+<<<<<<< upstream
         self._known: dict[str, Job] = {}
 
     def _factory(self):
@@ -255,6 +260,17 @@ class RenderQueue:
                     leaderboard: Optional[list[dict[str, Any]]] = None,
                     requester_player: Optional[int] = None, followed: bool = False) -> Job:
         row = RenderJob(
+=======
+        self._jobs: dict[str, Job] = {}
+
+    def offer(self, replay_path: str, title: str, *, beatmap_md5: str, beatmapset_id: Optional[int] = None,
+              skin: Optional[dict[str, Any]] = None, requester: int = 0, chat_id: int = 0,
+              now: Optional[float] = None, video_id: Optional[int] = None,
+              settings: Optional[dict[str, Any]] = None, in_app: bool = False,
+              video_meta: Optional[dict[str, Any]] = None, ruleset: int = 0,
+              worker_chat_id: Optional[int] = None) -> Job:
+        job = Job(
+>>>>>>> changes
             id=uuid.uuid4().hex[:16],
             replay_path=replay_path,
             title=title,
@@ -274,10 +290,14 @@ class RenderQueue:
             in_app=in_app,
             video_meta=dict(video_meta) if video_meta else None,
             ruleset=ruleset,
+<<<<<<< upstream
             leaderboard=list(leaderboard or []),
             troubles=[],
             requester_player=requester_player,
             followed=followed,
+=======
+            worker_chat_id=worker_chat_id,
+>>>>>>> changes
         )
         async with self._factory() as session:
             session.add(row)
@@ -322,6 +342,7 @@ class RenderQueue:
             await session.commit()
         self._known.pop(job_id, None)
 
+<<<<<<< upstream
     async def waiting(self, *, now: Optional[float] = None) -> list[Job]:
         await self.sweep(now=now)
         async with self._factory() as session:
@@ -361,6 +382,35 @@ class RenderQueue:
             if len(out) >= limit:
                 break
         return out
+=======
+    def ahead_of(self, job: Job, *, now: Optional[float] = None) -> int:
+        line = [other for other in self.waiting(now=now) if other.worker_chat_id == job.worker_chat_id]
+        return next((at for at, other in enumerate(line) if other.id == job.id), 0)
+
+    def open_for(self, requester: int) -> int:
+        return sum(1 for j in self._jobs.values() if j.requester == requester)
+
+    def claim(self, worker: str, name: str = "", *, now: Optional[float] = None,
+              rulesets: frozenset[int] = frozenset({0}),
+              worker_chats: frozenset[int] = frozenset()) -> Optional[Job]:
+        now = now if now is not None else monotonic()
+        self.sweep(now=now)
+        pending = [
+            job for job in self.waiting(now=now)
+            if job.ruleset in rulesets
+            and (job.worker_chat_id is None or job.worker_chat_id in worker_chats)
+        ]
+        if not pending:
+            return None
+        job = pending[0]
+        job.state = State.CLAIMED
+        job.worker = worker
+        job.worker_name = name
+        job.lease_until = now + LEASE_SECONDS
+        job.progress = None
+        logger.info("job %s claimed by %s", job.id, name or worker[:8])
+        return job
+>>>>>>> changes
 
     async def open_for(self, requester: int) -> int:
         async with self._factory() as session:

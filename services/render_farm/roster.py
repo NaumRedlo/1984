@@ -40,6 +40,8 @@ class Roster:
             self._seen[key] = worker
             logger.info("worker %s joined the farm", name or key[:8])
         worker.last_seen = now
+        if owner:
+            worker.owner = owner
         if name:
             worker.name = name
         if build:

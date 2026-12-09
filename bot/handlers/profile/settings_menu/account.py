@@ -6,7 +6,7 @@ from utils.i18n import t
 from utils.formatting.text import escape_html
 from utils.osu.resolve_user import get_registered_identity_user
 from utils.language import get_language, set_language
-from utils.osu import rulesets
+from utils.osu import rulesets, score_client
 from bot.handlers.dm_tenant import ensure_dm_tenant
 from bot.handlers.profile.settings_menu.common import _nav_row
 
@@ -43,6 +43,10 @@ async def _account_view(tg_id: int, lang: str = "en"):
         tier = escape_html(tier_name(held["name"], lang) or t("sts.acc.sub_creator", lang))
         text += t("sts.acc.sub" if held["active"] else "sts.acc.sub_ended", lang, name=tier, stage=held["stage"])
     rows = [[InlineKeyboardButton(text=t("sts.kb.ruleset", lang, mode=rulesets.TITLES[await rulesets.preferred(tg_id) or 0]), callback_data="st:acc:mode")]]
+    rows.append([InlineKeyboardButton(
+        text=t("sts.map_board", lang, client=await score_client.preferred(tg_id)),
+        callback_data="st:acc:map_board",
+    )])
     if held is not None and held["active"]:
         rows.append([InlineKeyboardButton(text=t("sts.kb.tint_on" if held["tint_cards"] else "sts.kb.tint_off", lang), callback_data="st:acc:tint:tint_cards")])
         rows.append([InlineKeyboardButton(text=t("sts.kb.titles_on" if held["tint_titles"] else "sts.kb.titles_off", lang), callback_data="st:acc:tint:tint_titles")])
@@ -90,6 +94,30 @@ async def cb_account_tint(callback: types.CallbackQuery, tenant_chat_id=None, la
     except Exception:
         pass
     await callback.answer(t("sts.done", lang))
+
+@router.callback_query(F.data == "st:acc:map_board")
+@router.callback_query(F.data.startswith("st:acc:map_board:"))
+async def cb_map_board(callback: types.CallbackQuery, tenant_chat_id=None, lang: str = "en"):
+    if not await ensure_dm_tenant(callback, tenant_chat_id):
+        return
+    telegram_id = callback.from_user.id
+    choice = callback.data.rsplit(":", 1)[1]
+    saved = choice in score_client.CLIENTS and await score_client.prefer(telegram_id, choice)
+    current = choice if saved else await score_client.preferred(telegram_id)
+    rows = [[
+        InlineKeyboardButton(
+            text=f"✓ {client}" if client == current else client,
+            callback_data=f"st:acc:map_board:{client}",
+        )
+        for client in score_client.CLIENTS
+    ], [InlineKeyboardButton(text=t("sts.kb.back", lang), callback_data="st:acc")]]
+    from bot.utils.safe_edit import safe_edit_text
+    await safe_edit_text(
+        callback.message, t("sts.map_board", lang, client=current),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer(t("sts.done", lang) if saved else None)
+
 
 def _ruleset_kb(current: int, lang: str = "en") -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=f"{'● ' if rid == current else ''}{name}", callback_data=f"st:acc:mode:{rid}")] for rid, name in rulesets.TITLES.items()]

@@ -16,6 +16,7 @@ from db.models.title_progress import UserTitleProgress
 from db.models.user import User
 from services.leaderboard.deltas import DELTA_CATEGORIES, absolute_for, delta_for
 from services.leaderboard.periods import current_period_key, period_start_utc, week_number
+from utils.formatting.pp import round_pp
 from utils.timeutils import utcnow
 from utils.titles import RARITY_ORDER, TITLE_REGISTRY
 from utils.ttl_cache import TTLCache
@@ -742,7 +743,7 @@ def friends_from(raw: Any) -> list[dict[str, Any]]:
             "osu_id": user.get("id"),
             "name": user.get("username") or "",
             "country": str(country).upper(),
-            "pp": int(stats.get("pp") or 0),
+            "pp": round_pp(stats.get("pp") or 0),
             "rank": int(stats.get("global_rank") or 0),
             "online": bool(user.get("is_online")),
             "seen": seen_at,
