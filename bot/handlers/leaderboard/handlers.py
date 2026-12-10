@@ -24,9 +24,16 @@ from utils.osu.resolve_user import get_registered_user
 from utils.formatting.text import escape_html
 from bot.handlers.dm_tenant import ensure_dm_tenant
 from bot.filters import TextTriggerFilter, TriggerArgs
-from bot.utils.safe_edit import safe_edit_media
+from bot.utils.safe_edit import discard_status, safe_edit_media
 
 from utils.osu import rulesets, score_client
+
+MAP_BOARD_VIEWS = (*score_client.CLIENTS, "all")
+
+
+def _board_label(client: str, lang: str) -> str:
+    return t("lbm.all_clients", lang) if client == "all" else client
+
 
 router = Router(name="leaderboard")
 logger = get_logger("handlers.leaderboard")
@@ -157,7 +164,7 @@ async def map_leaderboard_callback(callback: CallbackQuery, osu_api_client=None,
 
     await callback.answer()
     viewer_tg_id = callback.from_user.id
-    client = parts[4] if len(parts) >= 5 and parts[4] in score_client.CLIENTS else None
+    client = parts[4] if len(parts) >= 5 and parts[4] in MAP_BOARD_VIEWS else None
     if client is None:
         client = await score_client.preferred(viewer_tg_id)
     await _send_map_leaderboard(
@@ -181,10 +188,10 @@ def _build_lbm_keyboard(beatmap_id: int, beatmapset_id: int, page: int, total_pa
         rows.append(nav)
     rows.append([
         InlineKeyboardButton(
-            text=f"✓ {choice}" if choice == client else choice,
+            text=("✓ " if choice == client else "") + _board_label(choice, lang),
             callback_data="lbm:noop" if choice == client else f"lbm:{beatmap_id}:0:{ruleset}:{choice}",
         )
-        for choice in score_client.CLIENTS
+        for choice in MAP_BOARD_VIEWS
     ])
     if not beatmapset_id:
         beatmap_url = f"https://osu.ppy.sh/b/{beatmap_id}"
@@ -202,7 +209,7 @@ async def _send_map_leaderboard(message: types.Message, beatmap_id: int, osu_api
 
     async with get_db_session() as session:
         try:
-            result = await build_map_leaderboard(session, osu_api_client, beatmap_id, chat_id, sync=not edit, ruleset=ruleset, client=client)
+            result = await build_map_leaderboard(session, osu_api_client, beatmap_id, chat_id, sync=not edit, ruleset=ruleset, client=None if client == "all" else client)
             rows = result.rows
             beatmapset_id = result.beatmapset_id
             total_pages = result.total_pages
@@ -231,7 +238,7 @@ async def _send_map_leaderboard(message: types.Message, beatmap_id: int, osu_api
             data["title"] = name or title
             data["artist"] = artist if name else ""
             data["version"] = data.get("map_version")
-            data["footer"] = f"{t('lbm.footer', lang)} · {client}"
+            data["footer"] = f"{t('lbm.footer', lang)} · {_board_label(client, lang)}"
 
             data["lang"] = lang
 
@@ -248,14 +255,11 @@ async def _send_map_leaderboard(message: types.Message, beatmap_id: int, osu_api
                         reply_markup=kb,
                     )
                 else:
-                    if wait_msg:
-                        await wait_msg.delete()
                     await message.answer_photo(photo=buf, reply_markup=kb)
-                schedule_stale_refresh(rows, osu_api_client)
             except Exception as img_err:
                 logger.warning(f"Map leaderboard card generation failed: {img_err}")
                 text = [
-                    f"<b>Map leaderboard ({client})</b> — {escape_html(data.get('map_title') or 'Unknown map')}",
+                    f"<b>Map leaderboard ({_board_label(client, lang)})</b> — {escape_html(data.get('map_title') or 'Unknown map')}",
                     f"Beatmap ID: <code>{beatmap_id:,}</code>",
                     f"<b>PLAYS:</b> {int(data.get('total_plays') or 0):,}",
                 ]
@@ -265,10 +269,18 @@ async def _send_map_leaderboard(message: types.Message, beatmap_id: int, osu_api
                         text.append(f"#{row['position']} {escape_html(row['username'])} — {row['value']}")
                 else:
                     text.append(f"\n{t('lbm.no_plays', lang)}")
-                if edit:
-                    await message.answer("\n".join(text), parse_mode="HTML", reply_markup=kb)
-                elif wait_msg:
-                    await wait_msg.edit_text("\n".join(text), parse_mode="HTML", reply_markup=kb)
+                fallback = "\n".join(text)
+                if wait_msg:
+                    try:
+                        await wait_msg.edit_text(fallback, parse_mode="HTML", reply_markup=kb)
+                        return
+                    except Exception:
+                        logger.warning("Could not edit leaderboard loading message", exc_info=True)
+                await message.answer(fallback, parse_mode="HTML", reply_markup=kb)
+            else:
+                if wait_msg:
+                    await discard_status(wait_msg)
+                schedule_stale_refresh(rows, osu_api_client)
         except Exception as e:
             logger.error(f"Error in lbm: {e}", exc_info=True)
             err_text = t("lbm.build_failed", lang)

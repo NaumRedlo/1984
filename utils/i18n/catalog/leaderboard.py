@@ -55,6 +55,7 @@ CATALOG = {
                "• <code>lbm 123456</code> — по ID карты\n"
                "• <code>lbm https://osu.ppy.sh/beatmaps/...</code> — по ссылке"),
     },
+    "lbm.all_clients": {"en": "All clients", "ru": "Все клиенты"},
     "lbm.loading": {"en": "Loading the leaderboard…", "ru": "Загрузка лидерборда..."},
     "lbm.footer": {
         "en": "All results are updated every 5 minutes",
