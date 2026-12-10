@@ -309,3 +309,53 @@ async def test_a_failed_attempt_never_stands_on_the_chat_board_or_in_its_record_
     assert [entry["username"] for entry in result.data["history"]] == ["Passer"]
     assert result.data["average"] == "385.5 PP"
     assert (result.data["total_plays"], result.data["unique_players"]) == (3, 2)
+
+
+async def test_all_clients_button_shows_pre_migration_results(factory, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from bot.handlers.leaderboard import handlers
+
+    async with factory() as session:
+        await _seed(session, [("LegacyA", 300., 1), ("LegacyB", 400., 2)])
+    monkeypatch.setattr(handlers, "get_db_session", factory)
+    monkeypatch.setattr(handlers, "get_language", AsyncMock(return_value="ru"))
+    monkeypatch.setattr(handlers, "ensure_dm_tenant", AsyncMock(return_value=True))
+    monkeypatch.setattr(handlers, "schedule_stale_refresh", Mock())
+    render = AsyncMock(return_value=BytesIO(b"image"))
+    monkeypatch.setattr(handlers.card_renderer, "generate_map_leaderboard_v2_async", render)
+    api = AsyncMock()
+    api.get_beatmap.return_value = {"id": MAP, "version": "Extra", "status": "ranked"}
+    message = SimpleNamespace(photo=True, chat=SimpleNamespace(id=CHAT), edit_media=AsyncMock())
+    buttons = handlers._build_lbm_keyboard(MAP, 2, 0, 1, "ru").inline_keyboard
+    choice = next(b for row in buttons for b in row if b.text == "Все клиенты")
+    callback = SimpleNamespace(message=message, from_user=SimpleNamespace(id=1001),
+                               data=choice.callback_data, answer=AsyncMock())
+    await handlers.map_leaderboard_callback(callback, api, CHAT)
+    data = render.await_args.args[0]
+    assert data["total_plays"] == 2
+    assert {r["username"] for r in data["history"]} == {"LegacyA", "LegacyB"}
+    message.edit_media.assert_awaited_once()
+
+
+async def test_failed_map_photo_keeps_loading_message_for_text_reply(factory, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from bot.handlers.leaderboard import handlers
+
+    monkeypatch.setattr(handlers, "get_db_session", factory)
+    result = SimpleNamespace(rows=[], data={"map_title": "Song"}, beatmapset_id=1, total_pages=1)
+    monkeypatch.setattr(handlers, "build_map_leaderboard", AsyncMock(return_value=result))
+    monkeypatch.setattr(handlers.card_renderer, "generate_map_leaderboard_v2_async",
+                        AsyncMock(return_value=BytesIO(b"image")))
+    loading = AsyncMock()
+    message = SimpleNamespace(chat=SimpleNamespace(id=CHAT), answer=AsyncMock(return_value=loading),
+                              answer_photo=AsyncMock(side_effect=RuntimeError("photo rejected")))
+    await handlers._send_map_leaderboard(message, MAP, None)
+    message.answer_photo.assert_awaited_once()
+    loading.delete.assert_not_awaited()
+    loading.edit_text.assert_awaited_once()
+    assert "Song" in loading.edit_text.await_args.args[0]
+    assert loading.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
