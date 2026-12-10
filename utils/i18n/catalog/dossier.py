@@ -92,6 +92,10 @@ CATALOG = {
               "не нужно.",
     },
 
+    "farm.pick_group": {
+        "en": "Use group or switch in this chat to select a group you share with the bot, then send the replay again.",
+        "ru": "Выбери общую с ботом беседу командой group или switch в личке и отправь реплей ещё раз.",
+    },
     "farm.members_only": {
         "en": "Renders are only for members of the chats I am in. Join one of them and send the replay again.",
         "ru": "Рендер только для участников бесед, где есть бот. Вступи в одну из них и отправь реплей ещё раз.",

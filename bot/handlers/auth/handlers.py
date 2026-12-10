@@ -11,6 +11,7 @@ from db.database import get_db_session
 from db.player_data import clear_if_last
 from db.models.user import User
 from db.models.oauth_token import OAuthToken
+from utils.formatting.pp import round_pp
 from utils.logger import get_logger
 from utils.osu.resolve_user import (
     get_any_user_by_telegram_id,
@@ -111,7 +112,7 @@ async def register_user(message: types.Message, trigger_args: TriggerArgs, osu_a
                     telegram_id=tg_id,
                     osu_user_id=osu_id,
                     osu_username=osu_name,
-                    player_pp=int(user_data["pp"]),
+                    player_pp=round_pp(user_data["pp"]),
                     global_rank=user_data["global_rank"] or 0,
                     country=user_data["country_code"],
                     accuracy=round(user_data["accuracy"], 2),
@@ -129,7 +130,7 @@ async def register_user(message: types.Message, trigger_args: TriggerArgs, osu_a
             else:
                 user.osu_user_id = osu_id
                 user.osu_username = osu_name
-                user.player_pp = int(user_data["pp"])
+                user.player_pp = round_pp(user_data["pp"])
                 user.global_rank = user_data["global_rank"] or 0
                 user.country = user_data["country_code"]
                 user.accuracy = round(user_data["accuracy"], 2)
@@ -142,16 +143,23 @@ async def register_user(message: types.Message, trigger_args: TriggerArgs, osu_a
 
             await session.commit()
 
-            await refresh_user(user, session, osu_api_client, mode="full")
-            await session.commit()
-            await session.refresh(user)
+    except Exception:
+        logger.exception("Failed to register user %s", tg_id)
+        await wait_msg.edit_text(format_error(t("reg.sys_error", lang), lang), parse_mode="HTML")
+        return
 
+    try:
         action_word = t("reg.action.registered" if is_new else "reg.action.relinked", lang)
-        await wait_msg.edit_text(
-            t("reg.success", lang, name=osu_name, action=action_word,
-              rank=f"{user_data['global_rank']:,}", pp=f"{user_data['pp']:,}"),
-            parse_mode="HTML",
+        confirmation = t(
+            "reg.success", lang, name=escape_html(osu_name), action=action_word,
+            rank=f"{user_data['global_rank']:,}" if user_data["global_rank"] else "—",
+            pp=f"{round_pp(user_data['pp']):,}",
         )
+        try:
+            await wait_msg.edit_text(confirmation, parse_mode="HTML")
+        except Exception:
+            logger.warning("Could not edit registration confirmation for %s", tg_id, exc_info=True)
+            await message.answer(confirmation, parse_mode="HTML")
         logger.info(f"User {tg_id} successfully {'registered' if is_new else 're-linked'} as {osu_name} (ID: {osu_id})")
 
         if is_new and not await has_language(tg_id):
@@ -164,9 +172,17 @@ async def register_user(message: types.Message, trigger_args: TriggerArgs, osu_a
                 reply_markup=kb,
             )
 
-    except Exception as e:
-        logger.error(f"Failed to register user {tg_id}: {e}", exc_info=True)
-        await wait_msg.edit_text(format_error(t("reg.sys_error", lang), lang))
+    except Exception:
+        logger.exception("Could not send registration messages for %s", tg_id)
+
+    try:
+        async with get_db_session() as session:
+            user = await get_any_user_by_telegram_id(session, tg_id, chat_id)
+            if user and user.osu_user_id == osu_id:
+                await refresh_user(user, session, osu_api_client, mode="full")
+                await session.commit()
+    except Exception:
+        logger.exception("Could not refresh newly registered profile for %s", tg_id)
 
 @router.callback_query(F.data.startswith("reglang:"))
 async def cb_registration_language(callback: types.CallbackQuery):

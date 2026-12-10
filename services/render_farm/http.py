@@ -92,7 +92,8 @@ async def _serves(request: web.Request, line: RenderQueue) -> Optional[Serves]:
     owner = invites.owner(_token(request))
     if owner is None:
         return Serves(-1)
-    chats = frozenset(job.chat_id for job in await line.waiting() if job.chat_id < 0)
+    waiting = await line.waiting()
+    chats = {job.worker_chat_id or job.chat_id for job in waiting if job.worker_chat_id or job.chat_id < 0}
     inside = frozenset([chat for chat in chats if owner.telegram_id and await _telegram.is_member(chat, owner.telegram_id)])
     return Serves(owner.telegram_id, owner.player_id, inside)
 
@@ -990,19 +991,24 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
         from services.image.render.recent import build_recent_card_data
         from services.render_farm import witnessed
         from utils.language import get_language
+        from utils.osu.helpers import score_keyboard_data
 
         async with AsyncSessionFactory() as session:
             player = await videos.player_of(session, owner)
             row = await session.scalar(select(WitnessedPlay).where(WitnessedPlay.player_id == player.id, WitnessedPlay.replay_hash == replay)) if player else None
             if player is None or row is None:
                 return web.json_response({"error": "no play"}, status=404)
-            name, osu_user_id = player.osu_username or "", player.osu_user_id
+            name, osu_user_id, cover_url = player.osu_username or "", player.osu_user_id, player.cover_url
         raw = await witnessed.card_score(_osu, osu_user_id, row)
         lang = (await get_language(owner.telegram_id) or "en").lower()
         try:
-            data = await build_recent_card_data(raw, username=name, player_id=int(osu_user_id or 0), lang=lang, card_mode="shared", client=_osu)
+            data = await build_recent_card_data(
+                raw, username=name, player_id=int(osu_user_id or 0), player_cover_url=cover_url or "",
+                lang=lang, card_mode="shared", client=_osu,
+            )
             png = (await card_renderer.generate_recent_card_async(data)).getvalue()
-            await _telegram.send_photo(chat_id, png, "score.png")
+            keyboard = score_keyboard_data(data["beatmap_id"], data["beatmapset_id"], data["ruleset"], lang)
+            await _telegram.send_photo(chat_id, png, "score.png", reply_markup=keyboard)
         except Exception as exc:
             logger.warning("a witnessed play %s was not sent: %s", row.id, exc, exc_info=True)
             return web.json_response({"error": "not sent"}, status=502)

@@ -16,6 +16,7 @@ class RenderJob(Base):
     requester = Column(BigInteger, nullable=False, default=0)
     requester_player = Column(Integer, nullable=True)
     chat_id = Column(BigInteger, nullable=False, default=0)
+    worker_chat_id = Column(BigInteger, nullable=True)
     created = Column(Float, nullable=False)
     state = Column(String(16), nullable=False, default="waiting")
     worker = Column(String(128), nullable=True)

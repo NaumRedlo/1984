@@ -347,6 +347,28 @@ async def test_simultaneous_uploads_reserve_capacity_before_download(replay_send
     assert not orders._receiving
 
 
+async def test_dm_upload_uses_selected_group_but_keeps_private_delivery(replay_sender, monkeypatch):
+    from services.render_farm import members
+
+    bot, message, line, paths = replay_sender
+    bot.id = 1
+    message.chat = SimpleNamespace(id=777, type="private")
+    group = AsyncMock(side_effect=[None, -42])
+    membership = AsyncMock(return_value=True)
+    monkeypatch.setattr(orders, "get_dm_tenant", group)
+    monkeypatch.setattr(members, "shares_a_group", AsyncMock(return_value=True))
+    monkeypatch.setattr(members, "is_member", membership)
+
+    await orders.take(bot, message, "ru")
+    bot.download.assert_not_awaited()
+
+    await orders.take(bot, message, "ru")
+    job = (await line.waiting())[0]
+    assert (job.worker_chat_id, job.chat_id) == (-42, 777)
+    membership.assert_any_await(bot, -42, 1)
+    membership.assert_any_await(bot, -42, 777)
+
+
 @pytest.mark.parametrize("error", [OSError("failed"), asyncio.CancelledError()])
 async def test_failed_download_frees_reservation_and_removes_temporary_file(replay_sender, error):
     bot, message, line, paths = replay_sender
@@ -597,6 +619,12 @@ async def test_a_paired_device_renders_for_its_owners_chats_and_no_others(farm, 
         member = {"Authorization": "Bearer member-app", "X-Render-Worker": "Tower"}
         given = await client.post("/render/claim", json={}, headers=member)
         assert given.status == 200 and (await given.json())["id"] == job.id
+
+        private = await line.offer("dm.osr", "Private", beatmap_md5=HASH,
+                                   requester=88, chat_id=88, worker_chat_id=-5)
+        assert (await client.post("/render/claim", json={}, headers=outsider)).status == 204
+        given = await client.post("/render/claim", json={}, headers=member)
+        assert given.status == 200 and (await given.json())["id"] == private.id
     finally:
         invites.forget(invites.digest("member-app"))
         invites.forget(invites.digest("outsider-app"))

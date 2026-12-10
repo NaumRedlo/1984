@@ -9,8 +9,9 @@ from collections import Counter, deque
 from collections.abc import Mapping
 
 from config.settings import OSU_CLIENT_ID, OSU_CLIENT_SECRET, OSU_REQUEST_GAP
+from utils.formatting.pp import round_pp
 from utils.logger import get_logger
-from utils.osu import rulesets
+from utils.osu import rulesets, score_client
 from utils.singleflight import SingleFlight
 from services.refresh.runtime import background_request
 
@@ -519,7 +520,7 @@ class OsuApiClient:
             )
             user_model.osu_username = new_name
 
-        user_model.player_pp = int(stats.get("pp", 0))
+        user_model.player_pp = round_pp(stats.get("pp") or 0)
         user_model.global_rank = stats.get("global_rank") or 0
         user_model.accuracy = round(float(stats.get("accuracy", 0.0)), 2)
         user_model.play_count = int(stats.get("play_count", 0))
@@ -817,6 +818,7 @@ class OsuApiClient:
             stats = raw.get("statistics") or {}
 
             played_in = rulesets.of_score(raw)
+            client = score_client.of_score(raw)
             attrs = {
                 "ruleset": played_in,
                 "beatmap_id": beatmap_id,
@@ -852,6 +854,11 @@ class OsuApiClient:
             }
 
             attempt = existing.get(score_id)
+            native_score = score_client.native_score(raw, client)
+            if client is not None:
+                attrs["score_client"] = client
+                if native_score is not None or (attempt is not None and attempt.score_client != client):
+                    attrs["client_score"] = native_score
             if attrs["ranked_date"] is None:
                 attrs.pop("ranked_date")
             if raw.get("pp") is None and raw.get("passed") and played_in == 0 and (attempt is None or attempt.pp_estimated is None):

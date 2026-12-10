@@ -9,6 +9,7 @@ from sqlalchemy import select
 from db.models.user import User
 from db.models.user_mode_stats import UserModeStats
 from services.leaderboard.service import ROWS_PER_PAGE
+from utils.formatting.pp import round_pp
 from utils.logger import get_logger
 from utils.osu import rulesets
 
@@ -121,7 +122,7 @@ async def standings(session, chat_id: int, ruleset: int) -> list[dict]:
 
 def _row(entry: dict, **extra) -> dict:
     user = entry["user"]
-    pp = f"{int(round(entry['pp'])):,}".replace(",", " ")
+    pp = f"{round_pp(entry['pp']):,}".replace(",", " ")
     return {
         "position": entry["position"], "user_id": user.id, "username": user.osu_username,
         "active_title_code": user.active_title_code,

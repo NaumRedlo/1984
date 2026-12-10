@@ -127,12 +127,16 @@ class Job:
     followed: bool = False
     told: Optional[dict[str, Any]] = None
 
+    worker_chat_id: Optional[int] = None
+
     def belongs_to(self, telegram_id: int, player_id: Optional[int]) -> bool:
         if telegram_id:
             return self.requester == telegram_id
         return player_id is not None and self.requester == 0 and self.requester_player == player_id
 
     def served_by(self, worker: "Serves") -> bool:
+        if self.worker_chat_id is not None:
+            return self.worker_chat_id in worker.chats
         return self.belongs_to(worker.telegram_id, worker.player_id) or (self.chat_id < 0 and self.chat_id in worker.chats)
 
     def handed(self) -> dict[str, Any]:
@@ -224,6 +228,7 @@ class RenderQueue:
         job.leaderboard = list(row.leaderboard or [])
         job.troubles = list(row.troubles or [])
         job.requester_player = row.requester_player
+        job.worker_chat_id = row.worker_chat_id
         job.followed = bool(row.followed)
         job.told = dict(row.told) if row.told else None
         job.withdrawn = job.state is State.WITHDRAWN
@@ -253,7 +258,8 @@ class RenderQueue:
                     settings: Optional[dict[str, Any]] = None, in_app: bool = False,
                     video_meta: Optional[dict[str, Any]] = None, ruleset: int = 0,
                     leaderboard: Optional[list[dict[str, Any]]] = None,
-                    requester_player: Optional[int] = None, followed: bool = False) -> Job:
+                    requester_player: Optional[int] = None, followed: bool = False,
+                    worker_chat_id: Optional[int] = None) -> Job:
         row = RenderJob(
             id=uuid.uuid4().hex[:16],
             replay_path=replay_path,
@@ -278,6 +284,7 @@ class RenderQueue:
             troubles=[],
             requester_player=requester_player,
             followed=followed,
+            worker_chat_id=worker_chat_id,
         )
         async with self._factory() as session:
             session.add(row)

@@ -28,6 +28,7 @@ class _Osu:
                 "bpm": 200, "total_length": 250, "max_combo": 650, "status": "ranked",
                 "beatmapset": {"id": 77, "artist": "xi", "title": "Blue Zenith", "creator": "Asphyxia"}}
 
+
 def test_mods_are_said_the_way_the_rest_of_the_bot_says_them():
     assert witnessed.mods_said(0) == []
     assert witnessed.mods_said(8 | 16) == ["HD", "HR"]
@@ -280,7 +281,7 @@ async def test_the_app_sends_its_own_kept_play_to_the_chat_and_the_day_is_read(s
     photos = []
 
     async def built(raw, **kw):
-        return {"raw": raw}
+        return {"beatmap_id": 555, "beatmapset_id": 77, "ruleset": 0}
 
     class Picture:
         def getvalue(self):
@@ -289,8 +290,11 @@ async def test_the_app_sends_its_own_kept_play_to_the_chat_and_the_day_is_read(s
     async def drawn(data):
         return Picture()
 
-    async def photo(chat_id, picture):
+    async def photo(chat_id, picture, *, reply_markup):
         photos.append(chat_id)
+        beatmap, leaderboard = reply_markup.inline_keyboard[0]
+        assert beatmap.url == "https://osu.ppy.sh/beatmapsets/77#osu/555"
+        assert leaderboard.callback_data == "lbm:555::0"
 
     monkeypatch.setattr(recent, "build_recent_card_data", built)
     monkeypatch.setattr(card_renderer, "generate_recent_card_async", drawn)

@@ -13,6 +13,8 @@ class UserMapAttempt(Base):
     beatmap_id = Column(Integer, nullable=False, index=True)
     beatmapset_id = Column(Integer, nullable=True)
     score = Column(BigInteger, nullable=True)
+    score_client = Column(String(8), nullable=True)
+    client_score = Column(BigInteger, nullable=True)
     pp = Column(Float, nullable=False)
     pp_estimated = Column(Float, nullable=True)
     accuracy = Column(Float, nullable=True)

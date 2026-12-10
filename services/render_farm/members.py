@@ -41,6 +41,8 @@ def _raw_status(data: Any) -> Optional[str]:
         return None
     result = data.get("result", data)
     status = result.get("status") if isinstance(result, dict) else None
+    if status == "restricted" and not result.get("is_member"):
+        return "left"
     return status if isinstance(status, str) else None
 
 async def is_member(bot: Optional[Bot], chat_id: int, telegram_id: int) -> bool:
@@ -55,6 +57,8 @@ async def is_member(bot: Optional[Bot], chat_id: int, telegram_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id, telegram_id)
         status = getattr(member, "status", "left")
+        if status == "restricted" and not getattr(member, "is_member", False):
+            status = "left"
     except ClientDecodeError as exc:
         status = _raw_status(exc.data)
         if status is None:

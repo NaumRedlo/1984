@@ -20,6 +20,7 @@ from services.render_farm.roster import roster
 from utils.i18n import t
 from utils.logger import get_logger
 from utils.osr import Header, header
+from utils.tenant import get_dm_tenant
 
 logger = get_logger("services.render_farm.orders")
 
@@ -138,7 +139,16 @@ async def _order(bot: Bot, message: types.Message, person: types.User, fetch, la
     if message.chat.type == "private" and not await members.shares_a_group(bot, person.id):
         await refuse(message, person, lang, "farm.members_only", "intake", "shares no group with the bot", detail=detail)
         return
+    worker_chat_id = None
     async with AsyncSessionFactory() as session:
+        if message.chat.type == "private":
+            worker_chat_id = await get_dm_tenant(session, person.id)
+            if worker_chat_id is None:
+                await message.reply(t("farm.pick_group", lang))
+                return
+            if not await members.is_member(bot, worker_chat_id, bot.id) or not await members.is_member(bot, worker_chat_id, person.id):
+                await message.reply(t("farm.pick_group", lang))
+                return
         player = (await session.execute(select(Player.id).where(Player.telegram_id == person.id))).scalar_one_or_none()
     in_app = player is not None and (person.id in invites.linked() or player in invites.linked_players())
     os.makedirs(settings.RENDER_ORDERS_DIR, exist_ok=True)
@@ -185,7 +195,8 @@ async def _order(bot: Bot, message: types.Message, person: types.User, fetch, la
         meta = {"player": head.player, "song": song, "version": str((beatmap or {}).get("version") or ""), "map_hash": head.beatmap_md5}
         job = await queue.offer(path, title, beatmap_md5=head.beatmap_md5, beatmapset_id=set_id, skin=skin,
                                 requester=person.id, chat_id=message.chat.id, in_app=in_app, video_meta=meta,
-                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin, person.id), followed=True)
+                                ruleset=head.mode, leaderboard=rivals, settings=render_settings(skin, person.id),
+                                followed=True, worker_chat_id=worker_chat_id)
         if head.mode == 3:
             await message.reply(t("farm.mania_note", lang))
         status = await message.reply(await status_of(job, lang))

@@ -1,11 +1,9 @@
-from typing import Optional, Dict
+from typing import Optional
 
 from aiogram import Router, types
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import select
 
 from db.database import get_db_session
-from db.models.best_score import UserBestScore
 from db.models.user import User
 from services.command_refresh import RefreshBusy, RefreshCooldown, requests as refresh_requests
 from services import incidents
@@ -13,7 +11,6 @@ from services.image import card_renderer
 from utils.logger import get_logger
 from utils.osu.resolve_user import get_registered_user, get_reply_target_user, resolve_osu_query_status
 from utils.formatting.text import escape_html
-from utils.titles import TITLE_REGISTRY
 from utils.title_progress import bump_profile_opens
 from utils.i18n import t
 from utils.language import get_language

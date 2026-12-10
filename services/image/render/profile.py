@@ -25,6 +25,8 @@ from services.image.utils import (
     cover_center_crop,
 )
 
+from utils.formatting.pp import round_pp
+
 DASH_W = 1280
 DASH_H = 900
 CARD_M = 16
@@ -150,7 +152,7 @@ def _grade_color(g: str):
 
 def _grade_letter(g: str) -> str:
     g = (g or "").upper()
-    return {"X": "X", "XH": "X", "S": "S", "SH": "S"}.get(g, g)
+    return {"X": "X", "XH": "X", "SS": "X", "SSH": "X", "S": "S", "SH": "S"}.get(g, g)
 
 class ProfileCardMixin:
 
@@ -492,7 +494,7 @@ class ProfileCardMixin:
 
         pp = data.get("pp", 0) or 0
         cols = [
-            (72, S["performance"], f"{_sp(int(pp))}pp" if pp else "—", tint.tone(COL_CORAL)),
+            (72, S["performance"], f"{_sp(round_pp(pp))}pp" if pp else "—", COL_WHITE),
             (286, S["accuracy"], f"{(data.get('accuracy', 0) or 0):.2f}%", COL_WHITE),
             (496, S["play_count"], _sp(data.get("play_count", 0) or 0), COL_WHITE),
         ]
@@ -659,7 +661,7 @@ class ProfileCardMixin:
         g_cy = y + h - 12 - (g_bot - g_top) / 2
         g_right = self._text_mid(draw, x + 10, g_cy, label, gfont, gcol)
 
-        pp_txt = f"{int(pp)}pp"
+        pp_txt = f"{round_pp(pp)}pp"
         acc_txt = f"{acc:.2f}%"
         right = x + w - 10
         room = right - g_right - 8

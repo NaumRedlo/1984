@@ -8,6 +8,7 @@ from bot.utils.safe_edit import discard_status
 from db.database import get_db_session
 from services.image import card_renderer
 from services import recent_plays
+from utils.formatting.pp import round_pp
 from utils.logger import get_logger
 from utils.formatting.text import escape_html, format_error
 from utils.i18n import t
@@ -206,7 +207,7 @@ async def cmd_recent(message: types.Message, trigger_args: TriggerArgs, osu_api_
         stats = score.get("statistics", {})
         misses = stats.get("miss") or stats.get("count_miss") or 0
 
-        pp_line = f"<b>PP:</b> <b>{pp:.0f}pp</b>" if pp > 0 else "<b>PP:</b> —"
+        pp_line = f"<b>PP:</b> <b>{round_pp(pp)}pp</b>" if pp > 0 else "<b>PP:</b> —"
         fallback_text = t(
             "rs.fallback_text", lang, sep="═" * 25,
             name=escape_html(display_name), artist=escape_html(artist), title=escape_html(title),

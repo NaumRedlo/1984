@@ -17,6 +17,7 @@ from utils.best_scores import build_top_plays_list
 from utils.i18n import t
 from utils.language import get_language
 from utils.logger import get_logger
+from utils.osu.helpers import reported_full_combo
 from utils.osu.resolve_user import get_reply_target_user, get_registered_user, resolve_osu_query_status
 from utils.osu import star_rating
 from utils.formatting.text import escape_html
@@ -89,6 +90,7 @@ def _flatten_raw_score(raw: dict) -> dict:
         "accuracy": round(acc * 100, 2) if acc is not None else 0.0,
         "max_combo": raw.get("max_combo", 0),
         "rank": raw.get("rank", "F"),
+        "is_fc": reported_full_combo(raw),
         "pp": raw.get("pp") or 0.0,
         "is_legacy": bool(raw.get("legacy_score_id")),
         "previous_pp": None,

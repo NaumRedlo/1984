@@ -8,6 +8,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from services.image import tint
 from services.image import legibility
 from services.image.constants import (
+    ACCENT_GREEN,
+    PP_SS,
     SANS_BOLD,
     NUM_BOLD,
     SANS_SEMI,
@@ -34,6 +36,7 @@ from services.image.render.profile import (
     COL_MUTED,
     _sp,
 )
+from utils.formatting.pp import round_pp
 
 TP_W = 820
 
@@ -267,7 +270,7 @@ class TopPlaysCardMixin:
         badge_cx = x + 16 + GRADE_BADGE_R
         self._tp_grade_badge(img, badge_cx, mid, t.get("rank", "F") or "F", fonts)
 
-        pp_txt = f"{int(round(t.get('pp', 0.0)))}"
+        pp_txt = str(round_pp(t.get("pp") or 0))
         draw = ImageDraw.Draw(img)
         pp_right = x + w - 18
         pp_w = self._text_size(draw, pp_txt, fonts["pp_big"])[0]
@@ -279,7 +282,12 @@ class TopPlaysCardMixin:
         base = pp_cy + (big_bot - big_top) / 2
         lbl_top, lbl_bot = draw.textbbox((0, 0), "H", font=fonts["pp_lbl"])[1::2]
         self._text_mid(draw, pp_right, base - (lbl_bot - lbl_top) / 2, "pp", fonts["pp_lbl"], COL_MUTED, align="right")
-        pp_left = self._text_mid(draw, pp_right - suffix_w - 4, pp_cy, pp_txt, fonts["pp_big"], tint.tone(COL_CORAL),
+        pp_color = tint.tone(COL_CORAL)
+        if t.get("rank") in ("X", "XH", "SS", "SSH"):
+            pp_color = PP_SS
+        elif t.get("is_fc"):
+            pp_color = ACCENT_GREEN
+        pp_left = self._text_mid(draw, pp_right - suffix_w - 4, pp_cy, pp_txt, fonts["pp_big"], pp_color,
                                  align="right") - pp_w
         if client:
             self._text_mid(draw, pp_right, base + 14, client, fonts["client"], COL_MUTED, align="right")

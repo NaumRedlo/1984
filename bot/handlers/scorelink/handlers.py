@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 from aiogram import Router, types, F
-from aiogram.types import (
-    BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
-)
+from aiogram.types import BufferedInputFile
 
+from bot.keyboards.score import score_keyboard
 from services.image import card_renderer
 from services.image.render.recent import build_recent_card_data
-from utils.i18n import t
-from utils.osu import rulesets
 from utils.language import get_language
 from utils.logger import get_logger
 from utils.osu.helpers import remember_message_context
@@ -72,17 +69,10 @@ async def on_score_link(message: types.Message, osu_api_client):
         logger.warning("scorelink: build/render failed", exc_info=True)
         return
 
-    mode = ref.mode or "osu"
-    beatmap_url = f"https://osu.ppy.sh/beatmapsets/{data['beatmapset_id']}#{mode}/{data['beatmap_id']}"
-    rows = [[
-        InlineKeyboardButton(text=t("common.kb.beatmap", lang), url=beatmap_url),
-        InlineKeyboardButton(text=t("common.kb.leaderboard", lang), callback_data=f"lbm:{data['beatmap_id']}::{rulesets.parse(mode) or 0}"),
-    ]]
-
     try:
         sent = await message.answer_photo(
             BufferedInputFile(png, filename="score.png"),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            reply_markup=score_keyboard(data["beatmap_id"], data["beatmapset_id"], data["ruleset"], lang),
         )
         remember_message_context(sent.chat.id, sent.message_id, data)
     except Exception:

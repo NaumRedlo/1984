@@ -14,6 +14,7 @@ from services.image.constants import (
     TEXT_SECONDARY,
     ACCENT_RED,
     ACCENT_GREEN,
+    PP_SS,
     RECENT_ACCENT,
     RECENT_LINE,
     RECENT_BG,
@@ -33,8 +34,10 @@ from services.image.utils import (
     mod_ink,
     cover_center_crop,
 )
+from utils.formatting.pp import round_pp
 from utils.osu.pp_calculator import calculate_strains, calculate_pp, note_drift
 from utils.osu import assay_service, rulesets, star_rating
+from utils.osu.helpers import reported_full_combo
 from utils.osu.mod_utils import apply_mods
 from utils.logger import get_logger
 
@@ -237,8 +240,11 @@ class RecentCardMixin:
         n50 = int(data.get("count_50", 0) or 0)
         username = data.get("username", "???")
         is_passed = bool(data.get("passed", rank_grade != "F"))
-        is_fc = misses == 0 and is_passed
-        is_ss = rank_grade in ("X", "XH") or (acc >= 100.0 and is_passed)
+        full_combo = data.get("is_full_combo")
+        if full_combo is None:
+            full_combo = misses == 0 and map_max_combo > 0 and combo >= map_max_combo
+        is_fc = is_passed and full_combo
+        is_ss = is_passed and (rank_grade in ("X", "XH", "SS", "SSH") or acc >= 100.0)
 
         hit_objects = n300 + n100 + n50 + misses
         completion = min(hit_objects / total_objects, 1.0) if total_objects else (1.0 if is_passed else 0.0)
@@ -439,19 +445,22 @@ class RecentCardMixin:
             elif fw > 0:
                 draw.rounded_rectangle((bx0, by, bx0 + fw, by + 6), radius=3, fill=color)
 
-        pp_color = (110, 110, 122) if not is_passed else tint.Plain(TEXT_PRIMARY)
+        pp_color = tint.Plain(TEXT_PRIMARY)
+        if not is_passed:
+            pp_color = (110, 110, 122)
+        elif is_ss:
+            pp_color = PP_SS
+        elif is_fc:
+            pp_color = ACCENT_GREEN
 
         self._text_mid(draw, centers[0], lbl_cy, "PP", f_lbl, TEXT_SECONDARY, align="center")
-        self._text_mid(draw, centers[0], val_cy, f"{pp:.0f}" if pp else "—", f_val, pp_color, align="center")
+        self._text_mid(draw, centers[0], val_cy, f"{round_pp(pp)}" if pp else "—", f_val, pp_color, align="center")
         pp_badges = []
-        if is_fc:
-            pp_badges.append(("FC", ACCENT_GREEN))
-        elif pp_if_fc:
-            pp_badges.append((f"{pp_if_fc:.0f}pp", (60, 140, 60)))
-        if is_ss:
-            pp_badges.append(("SS", (255, 215, 0)))
-        elif pp_if_ss:
-            pp_badges.append((f"{pp_if_ss:.0f}pp", (160, 135, 10)))
+        if not is_ss:
+            if not is_fc and pp_if_fc:
+                pp_badges.append((f"{round_pp(pp_if_fc)}pp", (60, 140, 60)))
+            if pp_if_ss:
+                pp_badges.append((f"{round_pp(pp_if_ss)}pp", (160, 135, 10)))
         if pp_badges:
             specs = [(lbl, col, self._text_size(draw, lbl, f_lbl)[0] + 12) for lbl, col in pp_badges]
             tw = sum(bw for _, _, bw in specs) + 5 * (len(specs) - 1)
@@ -776,12 +785,9 @@ def _pick_score_value(score: dict) -> int:
     return 0
 
 def _detect_client(score: dict) -> str:
-    if score.get("build_id") is not None:
-        return "lazer"
-    legacy = score.get("legacy_total_score")
-    if isinstance(legacy, (int, float)) and legacy > 0:
-        return "stable"
-    return "lazer"
+    from utils.osu.score_client import of_score
+
+    return of_score(score) or "lazer"
 
 async def _top_place(client, raw_score: dict, player_id: int, ruleset: int) -> Optional[int]:
     score_id = raw_score.get("id")
@@ -969,6 +975,7 @@ async def build_recent_card_data(
         "accuracy": acc,
         "combo": combo,
         "misses": misses,
+        "is_full_combo": reported_full_combo(raw_score),
         "pp": pp,
         "beatmap_id": beatmap_id,
         "beatmapset_id": beatmapset.get("id", 0),
