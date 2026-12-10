@@ -6,6 +6,6 @@ asyncpg==0.32.0
 python-dotenv==1.2.4
 SQLAlchemy[asyncio]==2.1.10
 Pillow>=13.0.0
-fonttools>=4.67.0
+fonttools>=4.69.1
 cryptography>=50.0.2
 numpy>=2.0.0
