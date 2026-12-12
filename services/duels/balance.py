@@ -223,12 +223,13 @@ async def add_map(factory, actor: int, beatmap_id: int, slot: Optional[str], rea
         async with session.begin():
             role = await _allowed(session, actor, BALANCE_REVIEWER, owners)
             held = await session.get(DuelMapAssignment, beatmap_id)
-            if held is not None and held.state == catalog.REJECTED:
-                raise catalog.CatalogRefusal("REJECTED_STAYS")
+            restoring = held is not None and held.state == catalog.REJECTED
             if not await _within_stars(session, held, slot, entry, osu=osu):
                 raise catalog.CatalogRefusal("STARS_RANGE")
             _audit(session, actor, role, "map_add", str(beatmap_id), reason, after={"slot": slot, "outcome": outcome, "status": status}, now=now)
             decision = "APPROVE" if held is None or held.slot in (None, slot) else "MOVE"
+    if restoring:
+        await review_map(factory, actor, beatmap_id, "RESTORE", reason, owners, now=now)
     if slot is not None:
         await review_map(factory, actor, beatmap_id, decision, reason, owners, slot, now)
     return {"outcome": outcome, "status": status}

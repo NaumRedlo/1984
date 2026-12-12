@@ -265,12 +265,24 @@ async def test_a_reviewer_adds_one_map_and_an_unranked_one_plays_only_with_a_per
     async with factory() as session:
         assert (await session.get(DuelMapAssignment, 21)).slot == "NM3"
     await balance.review_map(factory, 1, 22, "REJECT", "not a duel map")
-    with pytest.raises(catalog.CatalogRefusal) as stays:
-        await balance.add_map(factory, 1, 22, "NM1", "try again", (), bring)
-    assert stays.value.code == "REJECTED_STAYS"
     async with factory() as session:
+        assert (await session.get(DuelMapAssignment, 22)).state == catalog.REJECTED
+    with pytest.raises(catalog.CatalogRefusal) as stays:
+        await balance.review_map(factory, 1, 22, "APPROVE", "approving straight away is still refused")
+    assert stays.value.code == "REJECTED_STAYS"
+    with pytest.raises(catalog.CatalogRefusal) as never_rejected:
+        await balance.review_map(factory, 1, 21, "RESTORE", "this one was never rejected")
+    assert never_rejected.value.code == "NOT_REJECTED"
+    await balance.review_map(factory, 1, 22, "RESTORE", "restored from the journal")
+    async with factory() as session:
+        assert (await session.get(DuelMapAssignment, 22)).state == catalog.UNASSIGNED
+    await balance.review_map(factory, 1, 22, "REJECT", "rejected again")
+    assert await balance.add_map(factory, 1, 22, "NM1", "brought back by its link", (), bring) == {"outcome": "unassigned", "status": "loved"}
+    async with factory() as session:
+        back = await session.get(DuelMapAssignment, 22)
+        assert (back.slot, back.state) == ("NM1", catalog.HUMAN_APPROVED)
         audit = [row.action for row in (await session.scalars(select(DuelAudit).order_by(DuelAudit.id))).all()]
-    assert audit[-1] == "map_reject", "a refused addition leaves no trace in the journal"
+    assert audit[-3:] == ["map_add", "map_restore", "map_approve"], "a restored map leaves its trace in the journal"
     with pytest.raises(catalog.CatalogRefusal) as easy_nm:
         await balance.add_map(factory, 1, 24, "NM1", "too easy without mods", (), bring)
     assert easy_nm.value.code == "STARS_RANGE"

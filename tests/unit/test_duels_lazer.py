@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from services.duels.lazer import judge
 from services.duels.verifier import Expected
 
@@ -38,7 +40,8 @@ class FakeOsu:
         return self.data
 
 
-async def test_manual_lazer_room_and_official_round(factory):
+@pytest.mark.parametrize("in_room", [True, False])
+async def test_manual_lazer_room_and_official_round(factory, in_room):
     clock = Clock()
     invited = await service.invite(factory, 1, 2, clock.op(), now=clock.now, client="lazer")
     duel_id = invited["id"]
@@ -73,10 +76,11 @@ async def test_manual_lazer_room_and_official_round(factory):
         latest = await session.scalar(select(DuelAttempt).where(DuelAttempt.round_id == current.id))
         payload = {"duel": duel_id, "round": current.id, "attempt": latest.id}
     await lazer.handle(factory, osu, "setup_round", {"payload": payload})
-    for player in (1, 2):
-        await series.ready(factory, duel_id, player, clock.op(), now=clock.tick())
-    await lazer.handle(factory, osu, "start_round", {"payload": {"duel": duel_id}})
-    assert (await _view(factory, duel_id, 1))["state"] == states.STARTING
+    if not in_room:
+        for player in (1, 2):
+            await series.ready(factory, duel_id, player, clock.op(), now=clock.tick())
+        await lazer.handle(factory, osu, "start_round", {"payload": {"duel": duel_id}})
+        assert (await _view(factory, duel_id, 1))["state"] == states.STARTING
     async with factory() as session:
         current = await session.scalar(select(DuelRound).where(DuelRound.duel_id == duel_id))
         attempt = await session.scalar(select(DuelAttempt).where(DuelAttempt.round_id == current.id))
@@ -87,8 +91,15 @@ async def test_manual_lazer_room_and_official_round(factory):
              "mods": [{"acronym": mod} for mod in SLOT_MODS[slot]], "total_score": 900}
     item = {"id": 9, "room_id": 4, "beatmap_id": beatmap, "ruleset_id": 0,
             "details": {"started_at": started}, "scores": [{**score, "user_id": 101}]}
+    if in_room:
+        osu.data["playlist_items"] = [{**item, "beatmap_id": beatmap + 1}]
+        osu.data["events"].append({"event_type": "game_started", "playlist_item_id": 9, "created_at": started})
+        await lazer.poll(factory, osu)
+        assert (await _view(factory, duel_id, 1))["state"] == states.WAITING_READY
+        osu.data["events"].pop()
+        item["details"] = {}
     osu.data["playlist_items"] = [item]
-    osu.data["events"].extend([{"event_type": "game_started", "playlist_item_id": 9},
+    osu.data["events"].extend([{"event_type": "game_started", "playlist_item_id": 9, "created_at": started if in_room else None},
                                {"event_type": "game_completed", "playlist_item_id": 9}])
     await lazer.poll(factory, osu)
     assert (await _view(factory, duel_id, 1))["state"] == states.PLAYING

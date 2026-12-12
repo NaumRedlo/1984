@@ -12,6 +12,7 @@ from db.models.player import Player
 from services.duels import balance, catalog, importer, states
 from services.duels.features import FEATURE_VERSION
 from services.duels.generator import SLOT_MODS
+from services.duels.osu_file import revision_meta
 from services.duels.rules import SLOTS, RESERVE_SLOTS, STARS_MOST, in_catalogue, reserved
 from services.duels.slot_model import hd2_ar_limit
 from utils.timeutils import utcnow
@@ -259,10 +260,11 @@ def _described(beatmap_id: int, digest: Optional[str], revision: Optional[DuelMa
     if bpm is not None and ("DT" in mods or "NC" in mods):
         bpm *= 1.5
     views = {mods_: row.features for mods_ in importer.VIEWED if (row := found.get((digest, mods_))) is not None and row.features}
+    title, artist, version, mapper = revision_meta(revision)
     return {"beatmap_id": beatmap_id, "beatmapset_id": int(revision.beatmapset_id) if revision is not None and revision.beatmapset_id else None,
-            "mapper": revision.mapper if revision is not None else None, "ranked_status": revision.ranked_status if revision is not None else None,
-            "title": revision.title if revision is not None else None, "artist": revision.artist if revision is not None else None,
-            "version": revision.version if revision is not None else None,
+            "mapper": mapper, "ranked_status": revision.ranked_status if revision is not None else None,
+            "title": title, "artist": artist,
+            "version": version,
             "tags": {key: (revision.tags or {}).get(key) or [] for key in ("tournaments", "stages", "slots")} | {"raw": (revision.tags or {}).get("raw") or ""} if revision is not None and revision.tags else None,
             "stars": (slotted or plain).stars if (slotted or plain) is not None else None, "plain_stars": plain.stars if plain is not None else None,
             "mods": mods, "revision": digest, "settings": settings, "length": played.get("length_seconds"), "bpm": bpm,
@@ -607,10 +609,11 @@ async def coverage_cell(factory, actor: int, slot: str, band: int, owners: tuple
                 feedback.get(int(assignment.beatmap_id), []),
                 stars=float(own),
             )
+            title, artist, version, mapper = revision_meta(revision)
             found.append({"beatmap_id": int(assignment.beatmap_id), "beatmapset_id": int(revision.beatmapset_id) if revision.beatmapset_id else None,
                           "tier": assignment.tier, "typical": _typical(model, slot, revision.hash, seen),
-                          "stars": float(own), "level": level, "mapper": revision.mapper, "artist": revision.artist, "title": revision.title,
-                          "version": revision.version, "reviewer": names.get(assignment.reviewer_id),
+                          "stars": float(own), "level": level, "mapper": mapper, "artist": artist, "title": title,
+                          "version": version, "reviewer": names.get(assignment.reviewer_id),
                           "main_slot": assignment.slot if assignment.slot != slot else None,
                           "warnings": warnings})
         return sorted(found, key=lambda item: (item["main_slot"] is not None, TIER_ORDER.get(item["tier"], 1), -(item["typical"] or 0.0), item["stars"]))
@@ -625,7 +628,7 @@ async def _stuck_detail(session, duel: Duel) -> dict[str, Any]:
         if entry is not None:
             beatmap = int(entry.beatmap_id)
             revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.hash == entry.revision_hash).limit(1))
-            title = revision.title if revision is not None else None
+            title = revision_meta(revision)[0]
     attempt = None if played is None else await session.scalar(select(DuelAttempt.attempt_no).where(DuelAttempt.round_id == played.id)
                                                                .order_by(DuelAttempt.attempt_no.desc()).limit(1))
     events = (await session.scalars(select(DuelEvent).where(DuelEvent.duel_id == duel.id)
@@ -741,7 +744,7 @@ async def live(factory, now: Optional[datetime] = None, watchers: Optional[Calla
                     found["stars"] = (entry_.metrics_snapshot or {}).get("stars") if entry_ is not None else None
                     revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.beatmap_id == entry_.beatmap_id,
                                                                                  DuelMapRevision.hash == entry_.revision_hash)) if entry_ is not None else None
-                    found["title"] = revision.title if revision is not None else None
+                    found["title"] = revision_meta(revision)[0]
                     analysis = await _analysis(session, entry_.revision_hash, "".join(SLOT_MODS.get(round_.slot, ()))) if entry_ is not None else None
                     features = (analysis.features or {}) if analysis is not None else {}
                     length, rate = features.get("length_seconds"), (features.get("effective") or {}).get("rate", 1.0)

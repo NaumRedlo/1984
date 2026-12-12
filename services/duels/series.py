@@ -11,6 +11,7 @@ from db.models.duel import (Duel, DuelAttempt, DuelBonus, DuelDraftAction, DuelP
 from services.duels import states
 from services.duels.errors import DuelError
 from services.duels.generator import SLOT_MODS, Pool
+from services.duels.osu_file import revision_meta
 from services.duels.rules import PARAMETERS, SLOTS
 from services.duels.service import Step, _locked, _participants, _run, snapshot
 from utils.timeutils import utcnow
@@ -99,7 +100,8 @@ async def view(session, duel: Duel, viewer_id: Optional[int]) -> dict[str, Any]:
                                                 .order_by(DuelMapAnalysis.created_at.desc()))
                 features = (analysis.features or {}) if analysis is not None else {}
                 length, rate = features.get("length_seconds"), (features.get("effective") or {}).get("rate", 1.0)
-                about[e.slot] = {"title": revision.title, "artist": revision.artist, "version": revision.version, "mapper": revision.mapper,
+                title, artist, version, mapper = revision_meta(revision)
+                about[e.slot] = {"title": title, "artist": artist, "version": version, "mapper": mapper,
                                  "beatmapset_id": int(revision.beatmapset_id) if revision.beatmapset_id else None,
                                  "song_seconds": round(length * rate, 3) if length is not None else None}
     found["pool"] = None if not shown else {
@@ -299,7 +301,7 @@ async def _start_when_ready(step: Step, duel: Duel, people: list[DuelParticipant
     attempt = await _attempt(step.session, current.id)
     attempt.commanded_at = step.now
     await step.move(duel, states.STARTING)
-    step.deadline(duel, "round_start", 30)
+    step.deadline(duel, "round_start", 120 if duel.client == "lazer" else 30)
     step.command(duel, "start_round", {"duel": duel.id, "round": current.id})
 
 async def room_all_ready(factory, duel_id: str, now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
@@ -426,20 +428,32 @@ async def round_configured(factory, duel_id: str, now: Optional[datetime] = None
     async def body(step, duel, people):
         for person in people:
             person.connection_state = "present"
+        if duel.client == "lazer":
+            current = (await _rounds(step.session, duel.id))[-1]
+            attempt = await _attempt(step.session, current.id)
+            attempt.commanded_at = step.now
         await step.move(duel, states.WAITING_READY)
         step.deadline(duel, "ready", PARAMETERS["ready_seconds"])
     return await _system(factory, duel_id, (states.ROUND_SETUP,), body, now)
 
-async def round_started(factory, duel_id: str, match_id: int, now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
+async def round_started(factory, duel_id: str, match_id: int, now: Optional[datetime] = None, *, lazer_attempt: Optional[int] = None) -> Optional[dict[str, Any]]:
     async def body(step, duel, people):
         current = (await _rounds(step.session, duel.id))[-1]
-        current.state = "playing"
         attempt = await _attempt(step.session, current.id)
+        if lazer_attempt is not None:
+            if duel.client != "lazer" or attempt.id != lazer_attempt:
+                return
+            if duel.state == states.WAITING_READY:
+                await step.move(duel, states.STARTING)
+            for person in people:
+                person.connection_state = "playing"
+        current.state = "playing"
         attempt.match_id = match_id
         attempt.start_at = step.now
         await step.move(duel, states.PLAYING)
         step.deadline(duel, "playing", await _playing_seconds(step.session, duel.id, current.slot))
-    return await _system(factory, duel_id, (states.STARTING,), body, now)
+    allowed = (states.WAITING_READY, states.STARTING) if lazer_attempt is not None else (states.STARTING,)
+    return await _system(factory, duel_id, allowed, body, now)
 
 async def _playing_seconds(session, duel_id: str, slot: str) -> float:
     _, entries = await _pool(session, duel_id)

@@ -1,6 +1,8 @@
 import hashlib
 import math
+import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Optional
 
 FILE_MOST = 4 * 1024 * 1024
@@ -243,3 +245,50 @@ def parse(raw: bytes) -> Beatmap:
                    int(beatmap_id) if beatmap_id and beatmap_id.isdigit() else None,
                    metadata.get("Title", ""), metadata.get("Artist", ""), metadata.get("Version", ""), metadata.get("Tags", ""),
                    int(beatmapset_id) if beatmapset_id and beatmapset_id.isdigit() and int(beatmapset_id) > 0 else None)
+
+
+@lru_cache(maxsize=2048)
+def _cached_header(folder: str, digest: str) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    path = os.path.join(folder, f"{digest}.osu")
+    if not os.path.exists(path):
+        return (None, None, None, None)
+    found: dict[str, str] = {}
+    in_meta = False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = raw.strip().lstrip("\ufeff")
+                if not line or line.startswith("//"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if in_meta:
+                        break
+                    in_meta = line == "[Metadata]"
+                    continue
+                if in_meta and ":" in line:
+                    key, _, value = line.partition(":")
+                    found[key.strip()] = value.strip()
+    except OSError:
+        return (None, None, None, None)
+    return (
+        found.get("Title", "")[:200] or None,
+        found.get("Artist", "")[:200] or None,
+        found.get("Version", "")[:200] or None,
+        found.get("Creator", "")[:64] or None,
+    )
+
+
+def revision_meta(revision, folder: Optional[str] = None) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    if revision is None:
+        return (None, None, None, None)
+    title, artist, version, mapper = revision.title, revision.artist, revision.version, revision.mapper
+    if title and artist and version and mapper:
+        return (title, artist, version, mapper)
+    digest = getattr(revision, "hash", None)
+    if not digest:
+        return (title, artist, version, mapper)
+    if folder is None:
+        from config.settings import DUEL_OSU_FOLDER
+        folder = DUEL_OSU_FOLDER
+    ft, fa, fv, fm = _cached_header(folder, digest)
+    return (title or ft, artist or fa, version or fv, mapper or fm)

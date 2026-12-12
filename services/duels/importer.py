@@ -118,14 +118,14 @@ async def ingest(factory, fetch, osu, entry: dict[str, Any], folder: str, model=
                                          ranked_status=entry.get("status"), mapper=entry.get("mapper"), source=source,
                                          object_count=len(beatmap.objects), format_version=beatmap.format_version, now=now)
         made.max_combo = entry.get("max_combo")
-        made.title = (entry.get("title") or "")[:200] or made.title
-        made.artist = (entry.get("artist") or "")[:200] or made.artist
-        made.version = (entry.get("version") or "")[:200] or made.version
+        made.title = (entry.get("title") or beatmap.title or "")[:200] or made.title
+        made.artist = (entry.get("artist") or beatmap.artist or "")[:200] or made.artist
+        made.version = (entry.get("version") or beatmap.version or "")[:200] or made.version
         said = entry.get("tags") or beatmap.tags
         made.tags = tags.read(said, described) if said or described else made.tags
         made.ranked_status = entry.get("status")
         made.beatmapset_id = made.beatmapset_id or entry["beatmapset_id"]
-        made.mapper = made.mapper or entry.get("mapper")
+        made.mapper = made.mapper or entry.get("mapper") or (beatmap.creator[:64] if beatmap.creator else None)
         held = await _analysed(session, digest)
         for mods, (features, stars) in analyses.items():
             if mods in held:
@@ -233,11 +233,12 @@ async def rename(factory, fetch, osu, folder: str, pause: float = 0.5, report=pr
         held_all = (await session.scalars(select(DuelMapRevision).order_by(DuelMapRevision.beatmap_id))).all()
     wanted = [held for held in held_all if held.title is None or held.version is None or not (held.tags or {}).get("raw")]
     for held in wanted:
-        read = await _named(folder, held.hash) if held.title is None or held.version is None or not (held.tags or {}).get("raw") else None
-        named = read[:3] if read is not None and (held.title is None or held.version is None) else None
+        missing_meta = held.title is None or held.version is None
+        read = await _named(folder, held.hash) if missing_meta or not (held.tags or {}).get("raw") else None
+        named = read[:4] if read is not None and missing_meta else None
         said, described = None, ""
         if not (held.tags or {}).get("raw"):
-            said = read[3] if read is not None else None
+            said = read[4] if read is not None else None
             if not said:
                 entry = await mirrors.describe(fetch, held.beatmap_id)
                 said = (entry or {}).get("tags")
@@ -246,7 +247,10 @@ async def rename(factory, fetch, osu, folder: str, pause: float = 0.5, report=pr
         async with factory() as session:
             made = await session.get(DuelMapRevision, held.id)
             if named is not None:
-                made.title, made.artist, made.version = made.title or named[0], made.artist or named[1], made.version or named[2]
+                made.title = made.title or named[0] or None
+                made.artist = made.artist or named[1] or None
+                made.version = made.version or named[2] or None
+                made.mapper = made.mapper or named[3] or None
             if said or described:
                 made.tags = tags.read(said, described)
             await session.commit()
@@ -264,7 +268,7 @@ async def rename(factory, fetch, osu, folder: str, pause: float = 0.5, report=pr
             report(f"{what} {assignment.beatmap_id} {assignment.slot} {assignment.state}: {revision.artist} - {revision.title} [{revision.version}]")
     return counted
 
-async def _named(folder: str, digest: str) -> Optional[tuple[str, str, str, str]]:
+async def _named(folder: str, digest: str) -> Optional[tuple[str, str, str, str, str]]:
     path = os.path.join(folder, f"{digest}.osu")
     if not os.path.exists(path):
         return None
@@ -272,7 +276,7 @@ async def _named(folder: str, digest: str) -> Optional[tuple[str, str, str, str]
         beatmap = await asyncio.to_thread(parse, await asyncio.to_thread(_read, path))
     except (OSError, OsuFileError):
         return None
-    return beatmap.title[:200], beatmap.artist[:200], beatmap.version[:200], getattr(beatmap, "tags", "")
+    return beatmap.title[:200], beatmap.artist[:200], beatmap.version[:200], (getattr(beatmap, "creator", "") or "")[:64], getattr(beatmap, "tags", "")
 
 REANALYSE_FAILURES = (OsuFileError, ValueError, ArithmeticError, IndexError, KeyError, TypeError)
 
@@ -499,8 +503,13 @@ async def _example_file(factory, fetch, example: corpus.Example, folder: str, no
                                         format_version=beatmap.format_version, status="ok", source=source,
                                         object_count=len(beatmap.objects), downloaded_at=now, mapper=beatmap.creator[:64] or None,
                                         title=beatmap.title[:200] or None, artist=beatmap.artist[:200] or None, version=beatmap.version[:200] or None))
-        elif revision.beatmapset_id is None and set_id:
-            revision.beatmapset_id = set_id
+        else:
+            if revision.beatmapset_id is None and set_id:
+                revision.beatmapset_id = set_id
+            revision.title = revision.title or beatmap.title[:200] or None
+            revision.artist = revision.artist or beatmap.artist[:200] or None
+            revision.version = revision.version or beatmap.version[:200] or None
+            revision.mapper = revision.mapper or beatmap.creator[:64] or None
         held = await _analysed(session, digest)
         for mods, features in analyses.items():
             if mods not in held:

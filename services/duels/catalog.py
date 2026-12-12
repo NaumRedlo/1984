@@ -156,6 +156,12 @@ def _grade(row, decision: str, tier: Any, reasons: Any) -> None:
         row.reasons = reasons or None
     row.tier = (row.tier or FITS) if tier is KEEP else tier
 
+async def _state_before_rejection(session, beatmap_id: int) -> str:
+    log = await session.scalar(select(DuelAssignmentLog).where(DuelAssignmentLog.beatmap_id == beatmap_id, DuelAssignmentLog.action == "reject")
+                               .order_by(DuelAssignmentLog.id.desc()).limit(1))
+    was = ((log.before or {}).get("state") if log is not None else None)
+    return was if was in (UNASSIGNED, AUTO_ASSIGNED, HUMAN_APPROVED) else UNASSIGNED
+
 async def review(session, beatmap_id: int, decision: str, reviewer_id: int, note: str, slot: Optional[str] = None,
                  now: Optional[datetime] = None, secondary: Any = KEEP, tier: Any = KEEP, reasons: Any = KEEP) -> dict[str, Any]:
     now = now or utcnow()
@@ -163,6 +169,16 @@ async def review(session, beatmap_id: int, decision: str, reviewer_id: int, note
     if row is None:
         raise CatalogRefusal("NOT_FOUND")
     before = _view(row)
+    if decision == "RESTORE":
+        if row.state != REJECTED:
+            raise CatalogRefusal("NOT_REJECTED")
+        row.state = await _state_before_rejection(session, beatmap_id)
+        if row.state == UNASSIGNED and row.slot is not None and row.confidence is None:
+            row.slot = None
+        row.reviewer_id, row.reviewed_at, row.note, row.updated_at = reviewer_id, now, note, now
+        await session.flush()
+        await _log(session, beatmap_id, reviewer_id, "restore", before, _view(row), note, now)
+        return _view(row)
     _decide(row, decision, slot)
     _second(row, decision, secondary)
     _grade(row, decision, tier, reasons)

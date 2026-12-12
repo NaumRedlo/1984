@@ -98,7 +98,7 @@ async def poll(factory, osu) -> None:
 
     async with factory() as session:
         ids = list((await session.scalars(select(Duel.id).where(
-            Duel.client == "lazer", Duel.state.in_([states.WAITING_PLAYERS, states.STARTING, states.PLAYING, states.VERIFYING])
+            Duel.client == "lazer", Duel.state.in_([states.WAITING_PLAYERS, states.WAITING_READY, states.STARTING, states.PLAYING, states.VERIFYING])
         ))).all())
     for duel_id in ids:
         await _poll_one(factory, osu, duel_id)
@@ -127,6 +127,7 @@ async def _poll_one(factory, osu, duel_id: str) -> None:
                 DuelPool.duel_id == duel_id, DuelPoolEntry.slot == current.slot))
             if attempt is None or entry is None or attempt.commanded_at is None:
                 return
+            attempt_id = attempt.id
             expected = Expected(int(entry.beatmap_id), frozenset(int(p.osu_user_id) for p in people),
                                 frozenset(SLOT_MODS[current.slot]), current.slot == "TB",
                                 attempt.commanded_at - timedelta(seconds=10))
@@ -144,19 +145,28 @@ async def _poll_one(factory, osu, duel_id: str) -> None:
         if {int(p.osu_user_id) for p in people}.issubset(seated):
             await series.players_present(factory, duel_id)
         return
-    if state == states.STARTING:
-        started = {e.get("playlist_item_id") for e in data["events"] if e.get("event_type") == "game_started"}
-        matches = [item for item in data["playlist_items"] if item.get("id") in started
-                   and item.get("beatmap_id") == expected.beatmap_id
-                   and (_moment((item.get("details") or {}).get("started_at")) or datetime.min) >= expected.started_after]
+    # Lazer hosts start games inside osu!, without a Bancho ready command.
+    # The item may have been queued long before play. Prefer the actual event.
+    starts = {e.get("playlist_item_id"): e.get("created_at") for e in data["events"]
+              if e.get("event_type") == "game_started" and e.get("playlist_item_id") is not None}
+    matches = []
+    for item in data["playlist_items"]:
+        if (item.get("id") not in starts or item.get("room_id") != room_id
+                or item.get("ruleset_id") != 0 or item.get("beatmap_id") != expected.beatmap_id):
+            continue
+        details = item.get("details") or {}
+        stamp = starts[item["id"]] or details.get("started_at")
+        if (_moment(stamp) or datetime.min) >= expected.started_after:
+            matches.append({**item, "details": {**details, "started_at": stamp}})
+    if state in (states.WAITING_READY, states.STARTING):
         if not matches:
             return
-        await series.round_started(factory, duel_id, room_id)
+        shown = await series.round_started(factory, duel_id, room_id, lazer_attempt=attempt_id)
+        if not shown or shown["state"] != states.PLAYING:
+            return
         state = states.PLAYING
     completed = {e.get("playlist_item_id") for e in data.get("events", []) if e.get("event_type") == "game_completed"}
-    candidates = [item for item in data.get("playlist_items", []) if isinstance(item, dict)
-                  and item.get("id") in completed and item.get("beatmap_id") == expected.beatmap_id
-                  and (_moment((item.get("details") or {}).get("started_at")) or datetime.min) >= expected.started_after]
+    candidates = [item for item in matches if item["id"] in completed]
     for item in sorted(candidates, key=lambda x: x.get("id", 0), reverse=True):
         verdict = judge(item, expected, room_id)
         if verdict.state in ("pending", "incomplete"):

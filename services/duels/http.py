@@ -240,8 +240,8 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         from services.duels import balance, catalog
 
         beatmap = request.match_info["beatmap"]
-        if not beatmap.isdigit() or said.get("decision") not in ("APPROVE", "MOVE", "REJECT", "QUARANTINE"):
-            raise web.HTTPBadRequest(text="decision is APPROVE, MOVE, REJECT or QUARANTINE")
+        if not beatmap.isdigit() or said.get("decision") not in ("APPROVE", "MOVE", "REJECT", "QUARANTINE", "RESTORE"):
+            raise web.HTTPBadRequest(text="decision is APPROVE, MOVE, REJECT, QUARANTINE or RESTORE")
         secondary = said.get("secondary", catalog.KEEP)
         if secondary is not catalog.KEEP and secondary is not None and not isinstance(secondary, str):
             raise web.HTTPBadRequest(text="secondary is a slot or null")
