@@ -1,3 +1,4 @@
+import math
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -8,7 +9,7 @@ from sqlalchemy import func, select
 from db.models.duel import Duel, DuelGlicko, DuelLease, DuelParticipant, DuelQueueEntry
 from db.models.player import Player
 from services.duels import glicko, portfolio, states
-from services.duels.rating import VERSION
+from services.duels.rating import VERSION, as_rating, period_of
 from services.duels.rules import PARAMETERS, RULES_VERSION
 from services.duels.service import Step
 from utils.timeutils import utcnow
@@ -25,6 +26,8 @@ MEETINGS_WITHIN = timedelta(hours=24)
 MEETINGS_MOST = 2
 UNKNOWN_PENALTY = 0.5
 CALIBRATION_PAIR_BONUS = 0.05
+NEAR_BEST = 0.04
+MAX_RATING_GAP = 400 * math.log10(WINDOWS[-1][2] / WINDOWS[-1][1])
 STALE_QUEUE_SECONDS = 120
 NO_POOL = ("range_declined",)
 NO_POOL_REST = timedelta(minutes=10)
@@ -38,6 +41,7 @@ class Seeker:
     theta: Optional[float]
     client: str = "stable"
     calibrating: bool = False
+    rd: float = 0.0
 
 def window(waited: float) -> tuple[float, float, float]:
     for limit, low, high, spread in WINDOWS:
@@ -47,7 +51,10 @@ def window(waited: float) -> tuple[float, float, float]:
 
 def price(first: Seeker, second: Seeker, waited: float, repeat: bool) -> Optional[float]:
     low, high, spread = window(waited)
-    p = glicko.closeness(first.rating, second.rating)
+    # Uncertainty helps placements, but never expand beyond the final rating window.
+    if abs(first.rating - second.rating) > MAX_RATING_GAP:
+        return None
+    p = glicko.closeness(first.rating, second.rating, first.rd, second.rd)
     if not low <= p <= high:
         return None
     known = [s.theta for s in (first, second) if s.theta is not None]
@@ -66,15 +73,20 @@ async def _seekers(session, now: datetime, present: Callable[[int], bool]) -> li
     entries = (await session.scalars(select(DuelQueueEntry).join(DuelLease, DuelLease.player_id == DuelQueueEntry.player_id)
                                      .where(DuelQueueEntry.status == "waiting", DuelQueueEntry.mode == "rated", DuelLease.kind == "queue")
                                      .order_by(DuelQueueEntry.enqueued_at, DuelQueueEntry.id))).all()
+    entries = [entry for entry in entries if present(entry.player_id)
+               or (now - entry.heartbeat_at).total_seconds() <= PARAMETERS["app_absence_seconds"]]
+    if len(entries) < 2:
+        return []
+    ratings = {row.player_id: row for row in (await session.scalars(select(DuelGlicko).where(
+        DuelGlicko.player_id.in_([entry.player_id for entry in entries]), DuelGlicko.version == VERSION))).all()}
     found = []
     for entry in entries:
-        if not present(entry.player_id) and (now - entry.heartbeat_at).total_seconds() > PARAMETERS["app_absence_seconds"]:
-            continue
-        held = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == entry.player_id, DuelGlicko.version == VERSION))
+        held = ratings.get(entry.player_id)
+        current = as_rating(held, period_of(now)) if held is not None else glicko.Rating()
         seen = await portfolio.observations_of(session, entry.player_id)
         theta = portfolio.estimate(seen, now).theta if seen else None
         calibrating = held is None or held.calibration_count < PARAMETERS["calibration_series"]
-        found.append(Seeker(entry.id, entry.player_id, entry.enqueued_at, held.rating if held else glicko.START_RATING, theta, entry.client, calibrating))
+        found.append(Seeker(entry.id, entry.player_id, entry.enqueued_at, current.rating, theta, entry.client, calibrating, current.rd))
     return found
 
 async def evict_stale(factory, present: Callable[[int], bool] = lambda player_id: True, now: Optional[datetime] = None,
@@ -122,22 +134,22 @@ async def pair(session, now: datetime, present: Callable[[int], bool]) -> Option
     seekers = await _seekers(session, now, present)
     for index, first in enumerate(seekers):
         waited_first = (now - first.enqueued_at).total_seconds()
-        best = None
-        for second in seekers[index + 1:] + seekers[:index]:
+        candidates = []
+        # The oldest eligible player gets priority. Each pair is symmetric.
+        for second in seekers[index + 1:]:
             if second.player_id == first.player_id or second.client != first.client:
+                continue
+            if price(first, second, waited_first, False) is None:
                 continue
             count, last = await _met(session, first.player_id, second.player_id, now - MEETINGS_WITHIN)
             if count >= MEETINGS_MOST or await _no_pool(session, first.player_id, second.player_id, now - NO_POOL_REST):
                 continue
-            waited = max(waited_first, (now - second.enqueued_at).total_seconds())
-            cost = price(first, second, waited, last is not None and now - last < REPEAT_WITHIN)
-            if cost is None:
-                continue
-            key = (cost, second.enqueued_at, second.entry_id)
-            if best is None or key < best[0]:
-                best = (key, second)
-        if best is not None:
-            return first, best[1]
+            cost = price(first, second, waited_first, last is not None and now - last < REPEAT_WITHIN)
+            if cost is not None:
+                candidates.append((cost, second))
+        if candidates:
+            cutoff = min(cost for cost, _ in candidates) + NEAR_BEST
+            return first, secrets.choice([other for cost, other in candidates if cost <= cutoff])
     return None
 
 async def offer(factory, present: Callable[[int], bool] = lambda player_id: True, now: Optional[datetime] = None) -> Optional[str]:

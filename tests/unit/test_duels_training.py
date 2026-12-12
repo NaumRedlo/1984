@@ -203,6 +203,9 @@ async def test_rejected_maps_and_feedback_confirmed_maps_join_training(factory):
     assert any(ex.feedback_verified and ex.slot == "NM2" and ex.set_id == 7001 for ex in found)
     version, report = await training.train(factory, steps=30)
     assert version == "kamerton-1"
+    assert report["nm3_check"]["with_offset"] == report["test"]["per_slot"]["NM3"]
+    assert report["nm3_check"]["without_offset"] == report["nm3_check"]["with_offset"]
+    assert report["nm3_check"]["changed"] == report["nm3_offset"] == 0
     assert report["rejected"] == 1
     assert report["feedback_confirmed"] == 1
     assert 0.35 <= report["temperature"] <= 2.5

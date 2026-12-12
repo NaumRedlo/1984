@@ -281,3 +281,32 @@ def test_summary_tracks_confident_auto_admit_metrics_for_reserve_slots():
     assert report["confident"]["reserve_slots"] == {"DT3": {"count": 3, "right": 2}}
     # trusted() still admits only active duel SLOTS
     assert "DT3" not in trusted({"test": report})
+
+
+def test_nm3_correction_only_removes_weak_predictions_with_validation_support():
+    classes = ("NM3", "NM4", "NM2")
+    truths = ["NM3"] * 20 + ["NM4"] * 14
+    logits = [[1.5, 0, 0]] * 20 + [[0.08, 0, -1]] * 14
+    ids = list(range(len(truths)))
+    assert kamerton.nm3_penalty(logits, truths, classes, ids) == 0.1
+    assert kamerton.nm3_penalty(logits, truths, classes, [1] * len(ids)) == 0
+    assert kamerton.nm3_penalty(logits, truths, classes, ids[:20] + [21] * 14) == 0
+    # Reducing recall by ten points is too costly, even with many false positives.
+    logits[:2] = [[0.07, 0, -1]] * 2
+    assert kamerton.nm3_penalty(logits, truths, classes, ids) == 0
+
+
+def test_nm3_offset_changes_order_after_reload_and_defaults_to_zero():
+    examples = _examples()
+    model = kamerton.StackedModel.fit(examples, steps=20)
+    model.gbdt = None
+    model.slots.weights = [[0.0] * len(row) for row in model.slots.weights]
+    model.slots.bias = [0.08 if slot == "NM3" else 0.0 if slot == "NM4" else -2.0 for slot in model.slots.classes]
+    body = model.dump()
+    assert "nm3_offset" not in body
+    assert kamerton.judge(kamerton.checked(body), examples[0]).best == "NM3"
+    corrected = kamerton.checked({**body, "nm3_offset": 0.1})
+    assert kamerton.judge(kamerton.checked(corrected.dump()), examples[0]).best == "NM4"
+    for bad in (True, -0.5, 2.0, float("nan")):
+        with pytest.raises(ValueError):
+            kamerton.checked({**body, "nm3_offset": bad})

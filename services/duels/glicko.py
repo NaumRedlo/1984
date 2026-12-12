@@ -93,5 +93,7 @@ def update(player: Rating, games: list[Game], tau: float = TAU) -> Rating:
     _finite(rating, rd, sigma)
     return Rating(rating, rd, sigma)
 
-def closeness(first: float, second: float) -> float:
-    return 1 / (1 + 10 ** ((second - first) / 400))
+def closeness(first: float, second: float, first_rd: float = 0.0, second_rd: float = 0.0) -> float:
+    # Symmetric queue estimate only. A rating update still uses the opponent's RD.
+    uncertainty = math.hypot(first_rd, second_rd) / SCALE
+    return 1 / (1 + 10 ** (_g(uncertainty) * (second - first) / 400))

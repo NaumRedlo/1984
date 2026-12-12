@@ -360,6 +360,44 @@ class QualityGate:
 STACK_FOLDS = 3
 SKILL_PATHS = tuple(f"skill.{skill}" for skill in SKILLS) + tuple(f"NFDT:skill.{skill}" for skill in SKILLS)
 
+def nm3_penalty(logits: list[list[float]], truths: list[str], classes: tuple[str, ...],
+                sets: list[int]) -> float:
+    """Learn a small logit correction only from held-out training folds."""
+    if "NM3" not in classes or len({sid for sid, label in zip(sets, truths) if label == "NM3"}) < 20:
+        return 0.0
+    alt = classes.index("NM3")
+    candidates = []
+    for row, label, sid in zip(logits, truths, sets):
+        if max(range(len(classes)), key=row.__getitem__) != alt:
+            continue
+        runner = max((i for i in range(len(classes)) if i != alt), key=row.__getitem__)
+        candidates.append((row[alt] - row[runner], label, classes[runner], sid))
+    hits = sum(label == "NM3" for _, label, _, _ in candidates)
+    if not hits or hits >= 0.70 * len(candidates):
+        return 0.0
+    support = truths.count("NM3")
+    precision = hits / len(candidates)
+    best = (1.25 * hits / (0.25 * support + len(candidates)), 0.0)
+    for penalty in (0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.0):
+        # Avoid ties so that class order cannot change the measured result.
+        if any(gap == penalty for gap, *_ in candidates):
+            continue
+        removed = [(label, runner, sid) for gap, label, runner, sid in candidates if gap < penalty]
+        lost = sum(label == "NM3" for label, _, _ in removed)
+        fixed = {sid for label, runner, sid in removed if label == runner}
+        remaining = len(candidates) - len(removed)
+        wrong = sum(label != runner for label, runner, _ in removed)
+        if not remaining or lost > 0.05 * support or len(fixed) < 3 or len(removed) <= 2 * wrong:
+            continue
+        if (hits - lost) / remaining < precision + 0.02:
+            continue
+        # F0.5 favours precision while retaining a hard floor on recall.
+        score = 1.25 * (hits - lost) / (0.25 * support + remaining)
+        if score > best[0]:
+            best = (score, penalty)
+    return best[1]
+
+
 @dataclass
 class StackedModel:
     layer: SkillLayer
@@ -369,6 +407,7 @@ class StackedModel:
     gbdt: Optional[MulticlassGBDT] = None
     gbdt_weight: float = 0.0
     slot_temperatures: Optional[dict[str, float]] = None
+    nm3_offset: float = 0.0
 
     @staticmethod
     def _oof_nll(logits_list: list[list[float]], targets: list[list[float]], weights: list[float]) -> float:
@@ -406,6 +445,8 @@ class StackedModel:
                               sample_weights=sample_weights, class_balance=CLASS_BALANCE)
         full_targets = targets_of(labels, slots.classes, also, shares)
         oof_lin, oof_gbdt, oof_targets, oof_weights, oof_truths = [], [], [], [], []
+        oof_sets = []
+        nm3_offset = 0.0
         cal_rounds = max(8, min(25, steps // 14))
         full_rounds = max(10, min(35, steps // 10))
         has_oof_gbdt = True
@@ -456,6 +497,7 @@ class StackedModel:
                     oof_targets.append(full_targets[i])
                     oof_weights.append(sample_weights[i])
                     oof_truths.append(labels[i])
+                    oof_sets.append(known[i].set_id)
 
         gbdt_weight = 0.0
         slot_temperatures: dict[str, float] = {}
@@ -469,6 +511,11 @@ class StackedModel:
                 oof_logits = blended(gbdt_weight)
             else:
                 oof_logits = oof_lin
+            nm3_offset = nm3_penalty(oof_logits, oof_truths, slots.classes, oof_sets)
+            if nm3_offset:
+                alt = slots.classes.index("NM3")
+                for scores in oof_logits:
+                    scores[alt] -= nm3_offset
             slots.temperature = calibrate_temperature(
                 oof_logits, oof_targets, oof_weights,
                 truths=oof_truths, classes=slots.classes, target_precision=CALIBRATION_PRECISION,
@@ -487,7 +534,7 @@ class StackedModel:
 
         quality = QualityGate.fit(known, rejected)
         return cls(SkillLayer.fit(known, strength, steps, rate, reporter(STACK_FOLDS + 1)), slots,
-                   quality=quality, gbdt=gbdt, gbdt_weight=gbdt_weight, slot_temperatures=slot_temperatures or None)
+                   quality=quality, gbdt=gbdt, gbdt_weight=gbdt_weight, slot_temperatures=slot_temperatures or None, nm3_offset=nm3_offset)
 
     def predict(self, features: dict[str, Any], base_ar: float, hr_cs: float, views: Optional[dict[str, dict[str, Any]]] = None,
                 stars: Optional[float] = None) -> Prediction:
@@ -498,6 +545,8 @@ class StackedModel:
             g_scores = self.gbdt.raw_scores(row)
             w = self.gbdt_weight
             scores = [(1.0 - w) * ls + w * gs for ls, gs in zip(scores, g_scores)]
+        if self.nm3_offset:
+            scores[model.classes.index("NM3")] -= self.nm3_offset
         ar_limit = hd2_ar_limit(stars)
         allowed = [(name != "HD2" or base_ar <= ar_limit) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
         masked = [score if ok else -math.inf for score, ok in zip(scores, allowed)]
@@ -528,6 +577,8 @@ class StackedModel:
         if self.gbdt is not None and self.gbdt_weight > 0.0:
             out["gbdt"] = self.gbdt.dump()
             out["gbdt_weight"] = self.gbdt_weight
+        if self.nm3_offset:
+            out["nm3_offset"] = self.nm3_offset
         if self.slot_temperatures:
             out["slot_temperatures"] = dict(self.slot_temperatures)
         return out
@@ -558,7 +609,10 @@ class StackedModel:
                     raise ValueError("slot temperature does not fit the model")
                 parsed[k] = float(v)
             slot_temperatures = parsed or None
-        return cls(layer, model, body.get("version", VERSION + "-stacked"), quality, gbdt, gbdt_weight, slot_temperatures)
+        offset = body.get("nm3_offset", 0.0)
+        if isinstance(offset, bool) or not isinstance(offset, (float, int)) or not 0 <= offset <= 1 or (offset and "NM3" not in model.classes):
+            raise ValueError("invalid NM3 correction")
+        return cls(layer, model, body.get("version", VERSION + "-stacked"), quality, gbdt, gbdt_weight, slot_temperatures, float(offset))
 
 def load_model(body: dict[str, Any]):
     return StackedModel.load(body) if body.get("kind") == "stacked" else SlotModel.load(body)
@@ -835,7 +889,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256()
+    made = hashlib.sha256(b"nm3-calibration-v1;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)

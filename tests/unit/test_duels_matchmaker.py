@@ -254,3 +254,46 @@ def test_calibrating_players_are_preferred_together_when_other_factors_tie():
         matchmaker.price(Seeker(1, 1, NOW, 1500.0, 5.0, calibrating=True), Seeker(2, 2, NOW, 1540.0, 5.0, calibrating=True), 0, False)
         < matchmaker.price(Seeker(1, 1, NOW, 1500.0, 5.0, calibrating=True), Seeker(3, 3, NOW, 1540.0, 5.0, calibrating=False), 0, False)
     )
+
+
+def test_queue_uncertainty_is_symmetric_and_has_a_hard_limit():
+    from dataclasses import replace
+    from services.duels import glicko
+
+    a, b = _seeker(1, 1500), _seeker(2, 1600)
+    assert matchmaker.price(a, b, 0, False) is None
+    a = replace(a, rd=350)
+    b = replace(b, rd=250)
+    assert matchmaker.price(a, b, 0, False) is not None
+    assert matchmaker.price(a, b, 0, False) == pytest.approx(matchmaker.price(b, a, 0, False))
+    assert glicko.closeness(1500, 1600, 350, 250) + glicko.closeness(1600, 1500, 250, 350) == pytest.approx(1.0)
+    assert matchmaker.price(a, replace(b, rating=1900), 1200, False) is None
+
+
+async def test_random_draw_keeps_oldest_and_only_considers_near_best(factory, monkeypatch):
+    for player in range(1, 5):
+        await _queue(factory, player, NOW - timedelta(seconds=50 - player))
+    async with factory() as session:
+        session.add(DuelGlicko(player_id=4, version=matchmaker.VERSION, rating=1580, rd=350, sigma=0.06))
+        await session.commit()
+
+        def last(options):
+            assert [s.player_id for s in options] == [2, 3]
+            return options[-1]
+
+        monkeypatch.setattr(matchmaker.secrets, "choice", last)
+        first, second = await matchmaker.pair(session, NOW, lambda _: True)
+        assert (first.player_id, second.player_id) == (1, 3)
+
+
+async def test_queue_uses_inactivity_adjusted_rd_without_writing_ratings(factory):
+    for player in (1, 2):
+        await _queue(factory, player, NOW)
+    async with factory() as session:
+        held = DuelGlicko(player_id=1, version=matchmaker.VERSION, rating=1500, rd=60, sigma=0.06,
+                          last_period=matchmaker.period_of(NOW) - 30)
+        session.add(held)
+        await session.commit()
+        first, second = await matchmaker._seekers(session, NOW, lambda _: True)
+        assert 60 < first.rd < second.rd == 350
+        assert held.rd == 60 and not session.dirty

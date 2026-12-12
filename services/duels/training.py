@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -124,7 +125,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                                     .order_by(DuelModelVersion.created_at.desc()))
     if last is not None and (last.report or {}).get("fingerprint") == printed:
         return None
-    judged, years = [], {}
+    judged, baseline, years = [], [], {}
     folds = [(str(year), [example for example in examples if not example.own and not example.decided and not example.feedback_verified and example.year == year])
              for year in sorted({example.year for example in examples if not example.own and not example.decided and not example.feedback_verified})]
     folds.append(("queue", [example for example in examples if example.decided and example.slot != kamerton.OTHER and held_out(example.set_id)]))
@@ -147,6 +148,11 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
         emit(phase="validation", fold=name, checks_done=index)
         model = await asyncio.to_thread(kamerton.StackedModel.fit, rest, 0.01, steps, progress=reporter(offset))
         part = await asyncio.to_thread(kamerton.judged_on, model, held)
+        # Compare top choices on identical unseen sets without fitting a second model.
+        if model.nm3_offset:
+            baseline.extend(await asyncio.to_thread(kamerton.judged_on, replace(model, nm3_offset=0.0), held))
+        else:
+            baseline.extend(part)
         years[name] = kamerton.summary(part)
         judged += part
         offset += unit + 1
@@ -160,6 +166,11 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     model.version = version
     corpus = [example for example in examples if not example.decided and not example.feedback_verified]
     test_summary = kamerton.summary(judged)
+    before = kamerton.summary(baseline)["per_slot"]["NM3"]
+    nm3_check = {"without_offset": before, "with_offset": test_summary["per_slot"]["NM3"],
+                 "changed": sum(a.best != b.best for a, b in zip(baseline, judged)),
+                 "fixed": sum(a.best != b.best and b.best == b.truth for a, b in zip(baseline, judged)),
+                 "lost": sum(a.best != b.best and a.best == a.truth for a, b in zip(baseline, judged))}
     found_report = {"name": NAME, "number": number, "kind": "stacked", "maps": len(examples), "corpus": len(corpus),
                     "own": sum(1 for example in corpus if example.own),
                     "queue": sum(1 for example in examples if example.decided and example.slot != kamerton.OTHER),
@@ -169,6 +180,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                     "verified": sum(1 for example in corpus if example.verified),
                     "temperature": round(model.slots.temperature, 4),
                     "slot_temperatures": model.slot_temperatures or {},
+                    "nm3_offset": model.nm3_offset, "nm3_check": nm3_check,
                     "quality_gate": model.quality is not None,
                     "gbdt_weight": round(model.gbdt_weight, 4),
                     "gbdt_rounds": len(model.gbdt.trees) if model.gbdt is not None else 0,

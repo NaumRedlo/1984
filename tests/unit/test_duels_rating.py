@@ -213,3 +213,24 @@ async def test_meeting_includes_banners_for_active_and_former_subscribers_only(f
     assert shown_ab["players"]["1"]["cover"] == "https://assets.ppy.sh/user-profile-covers/101/active.jpg"
     assert shown_ab["players"]["2"]["cover"] == "https://assets.ppy.sh/user-profile-covers/102/former.jpg"
     assert "cover" not in shown_ac["players"]["3"]
+
+
+async def test_archive_does_not_assign_a_shared_period_delta_to_one_duel(factory):
+    from services.duels import archive
+    await _series(factory, 1, 1, 2, 1)
+    await _series(factory, 2, 1, 3, 3)
+    await _series(factory, 3, 1, 2, 1, mode="direct")
+    await rating.sweep(factory, rating.period_end(rating.period_of(NOW)) + timedelta(seconds=1))
+    async with factory() as session:
+        for duel in await session.scalars(select(Duel)):
+            duel.finalized_at = NOW
+        assert not await archive.changes(session, ["d1"])
+        for player in await session.scalars(select(DuelGlicko)):
+            player.calibration_count = 5
+        await session.flush()
+        delta = await archive.changes(session, ["d1"])
+        assert set(delta) == {("d1", 2)}
+        assert delta["d1", 2]["after"] < delta["d1", 2]["before"]
+        info = await archive.overview(session, 1)
+        assert (info["total"], info["won"]) == (2, 1)
+        assert info["points"] == [1500, info["rating"]]

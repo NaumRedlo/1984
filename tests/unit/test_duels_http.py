@@ -570,7 +570,14 @@ async def test_public_archive_paginates_tied_dates_and_exposes_only_finished_sco
     older = await (await client.get("/render/duels/archive", params={"before": page["next"]}, headers=_as(3))).json()
     assert [row["id"] for row in older["duels"]] == ["00000000-0000-0000-0000-000000000000"]
     assert older["next"] is None
-    assert await (await client.get(f"/render/duels/archive/{first['id']}", headers=_as(3))).json() == {"rounds": []}
+    detail = await (await client.get(f"/render/duels/archive/{first['id']}", headers=_as(3))).json()
+    assert detail["rounds"] == detail["pool"] == []
+    assert detail["duel"] == page["duels"][0]
+    assert page["overview"]["player"] == 3 and page["overview"]["total"] == 0
+    assert "room" not in detail["duel"] and "seed" not in detail["duel"]
+    for search, count in [("ONE", 1), ("%", 0), ("unknown", 0)]:
+        filtered = await (await client.get("/render/duels/archive", params={"q": search}, headers=_as(3))).json()
+        assert len(filtered["duels"]) == count
     assert (await client.get(f"/render/duels/{first['id']}", headers=_as(3))).status == 403
 
 async def test_archive_nonempty_round_result(client, factory):
@@ -588,12 +595,27 @@ async def test_archive_nonempty_round_result(client, factory):
         attempt = DuelAttempt(round_id=round_.id, attempt_no=1, expected_mods={})
         session.add(attempt)
         await session.flush()
-        session.add_all([DuelRoundScore(attempt_id=attempt.id, osu_user_id=101, score_v2=123456, mods=[], accuracy=0.98, max_combo=300),
+        session.add_all([DuelRoundScore(attempt_id=attempt.id, osu_user_id=101, score_v2=123456, mods=['NF'], statistics={'miss': 2}, accuracy=0.98, max_combo=300),
                          DuelRoundScore(attempt_id=attempt.id, osu_user_id=102, score_v2=100000, mods=[], accuracy=0.95, max_combo=200)])
+        from db.models.duel import DuelPool, DuelPoolEntry
+        from db.models.duel_catalog import DuelMapRevision
+        pool = DuelPool(duel_id=match.id, manifest_hash="m", catalog_version="v", analyzer_version="a", profile_versions={})
+        session.add(pool)
+        await session.flush()
+        session.add(DuelMapRevision(beatmap_id=42, beatmapset_id=75, hash="a"*32, title="Example", artist="A", version="V", mapper="M"))
+        session.add(DuelPoolEntry(pool_id=pool.id, slot="NM1", beatmap_id=42, revision_hash="a"*32,
+                                  mods=["NF"], metrics_snapshot={}, review_state="verified", used=True))
         await session.commit()
     response = await client.get(f"/render/duels/archive/{duel['id']}", headers=_as(3))
     assert response.status == 200
-    assert await response.json() == {'rounds': [{'ordinal': 1, 'slot': 'NM1', 'state': 'done', 'winner': 1, 'ties': 0, 'picked_by': None, 'scores': {'1': {'score': 123456, 'accuracy': 0.98, 'combo': 300}, '2': {'score': 100000, 'accuracy': 0.95, 'combo': 200}}, 'title': None}]}
+    assert (await response.json())['rounds'] == [{'ordinal': 1, 'slot': 'NM1', 'state': 'done', 'winner': 1, 'ties': 0, 'picked_by': None, 'scores': {'1': {'score': 123456, 'mods': ['NF'], 'misses': 2, 'accuracy': 0.98, 'combo': 300}, '2': {'score': 100000, 'accuracy': 0.95, 'combo': 200}}, 'title': None}]
+    assert (await response.json())["pool"] == []
+    async with factory() as session:
+        (await session.get(DuelPool, pool.id)).revealed_at = datetime(2026, 1, 1)
+        await session.commit()
+    sheet = await (await client.get(f"/render/duels/archive/{duel['id']}", headers=_as(3))).json()
+    assert sheet["pool"][0]["title"] == sheet["rounds"][0]["title"] == "Example"
+    assert sheet["duel"]["cover_set"] == 75
 
 
 async def test_invitation_client_is_validated_and_persisted(client):

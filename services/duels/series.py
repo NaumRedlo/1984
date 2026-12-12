@@ -78,6 +78,13 @@ async def round_results(session, duel_id: str, people: list[DuelParticipant]) ->
                 player = by_osu.get(int(score.osu_user_id))
                 if player is not None:
                     scores[str(player)] = {"score": int(score.score_v2), "accuracy": score.accuracy, "combo": score.max_combo}
+                    stats = score.statistics or {}
+                    if isinstance(stats, dict):
+                        misses = stats.get("miss", stats.get("count_miss"))
+                        if isinstance(misses, int) and misses >= 0:
+                            scores[str(player)]["misses"] = misses
+                    if score.mods:
+                        scores[str(player)]["mods"] = score.mods
         shown_rounds.append({"ordinal": r.ordinal, "slot": r.slot, "state": r.state, "winner": r.winner_id, "ties": r.tie_count,
                              "picked_by": r.selected_by, "scores": scores})
     return shown_rounds

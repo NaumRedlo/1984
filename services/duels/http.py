@@ -202,7 +202,8 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
     async def archive_page(request, player, said):
         from services.duels import archive
         async with factory_of()() as session:
-            return await archive.page(session, request.query.get("before"))
+            return await archive.page(session, request.query.get("before"), player,
+                                      request.query.get("mode"), request.query.get("q", ""))
 
     async def archive_result(request, player, said):
         from services.duels import archive

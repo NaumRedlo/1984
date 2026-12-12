@@ -56,7 +56,7 @@ async def _held(session, player_id: int, version: str) -> DuelGlicko:
         await session.flush()
     return row
 
-def _as_rating(row: DuelGlicko, period: int) -> glicko.Rating:
+def as_rating(row: DuelGlicko, period: int) -> glicko.Rating:
     current = glicko.Rating(row.rating, row.rd, row.sigma)
     skipped = period - row.last_period - 1 if row.last_period is not None else 0
     return glicko.idle(current, skipped) if skipped > 0 else current
@@ -82,7 +82,7 @@ async def process(factory, period: int, now: Optional[datetime] = None, version:
             )).all())
             players = sorted({result.player_id for result in results} | {result.opponent_id for result in results})
             rows = {player: await _held(session, player, version) for player in players}
-            start = {player: _as_rating(rows[player], period) for player in players}
+            start = {player: as_rating(rows[player], period) for player in players}
             digest = hashlib.sha256(json.dumps([[r.duel_id, r.player_id, r.opponent_id, r.result] for r in results],
                                                separators=(",", ":")).encode()).hexdigest()
             for player in sorted({result.player_id for result in results}):
@@ -132,7 +132,7 @@ async def projection(session, duel: Duel, viewer_id: Optional[int], version: str
 
     async def held(player_id: int) -> glicko.Rating:
         row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player_id, DuelGlicko.version == version))
-        return _as_rating(row, period) if row is not None else glicko.Rating()
+        return as_rating(row, period) if row is not None else glicko.Rating()
 
     before = await held(viewer_id)
     after = glicko.update(before, [glicko.Game(await held(other), 1.0 if duel.winner_id == viewer_id else 0.0)])
@@ -177,7 +177,7 @@ async def meeting(session, duel: Duel, version: str = VERSION) -> dict[str, Any]
     found: dict[str, Any] = {"players": {}, "between": {}}
     for player in ids:
         row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player, DuelGlicko.version == version))
-        shown = _as_rating(row, period) if row is not None else None
+        shown = as_rating(row, period) if row is not None else None
         calibrating = row is None or row.calibration_count < PARAMETERS["calibration_series"]
         mine = {duel_id: winner for duel_id, winner, who in done if who == player}
         entry: dict[str, Any] = {
@@ -200,7 +200,7 @@ async def standing(factory, player_id: int, now: Optional[datetime] = None, vers
     if row is None:
         return {"calibrating": True, "played": 0, "needed": PARAMETERS["calibration_series"], "rating": None, "rd": None,
                 "next_update": period_end(period_of(now)).isoformat() + "Z"}
-    shown = _as_rating(row, period_of(now))
+    shown = as_rating(row, period_of(now))
     calibrating = row.calibration_count < PARAMETERS["calibration_series"]
     return {"calibrating": calibrating, "played": row.calibration_count, "needed": PARAMETERS["calibration_series"],
             "rating": None if calibrating else round(shown.rating), "rd": round(shown.rd), "provisional": round(shown.rating),
