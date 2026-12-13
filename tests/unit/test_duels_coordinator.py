@@ -377,3 +377,60 @@ async def test_pressing_ready_in_the_room_starts_the_round(factory, monkeypatch)
     assert await _state(factory, duel_id) == states.STARTING
     await outbox.sweep(factory)
     assert await _state(factory, duel_id) == states.PLAYING
+
+
+async def test_catalogue_and_history_enforce_rules_peak_and_repeat_avoidance(factory):
+    from db.models.duel import DuelParticipant, DuelPool, DuelPoolEntry
+    from services.duels.coordinator import _player_history, catalogue
+
+    now = utcnow()
+    async with factory() as session:
+        # Clean HUMAN_APPROVED NM1 map with secondary HR2 that violates cs_low -> NM1 stays, HR2 secondary is dropped
+        d1 = f"{1001:032x}"
+        session.add(DuelMapRevision(beatmap_id=1001, beatmapset_id=10010, hash=d1, status="ok", ranked_status="ranked", mapper="CleanM"))
+        session.add(DuelMapAssignment(beatmap_id=1001, slot="NM1", secondary_slots=["HR2"], state="HUMAN_APPROVED", revision_hash=d1, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d1, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=5.6, features={"effective": {"ar": 9.0, "cs": 4.2}, "length_seconds": 150.0, "strain": {"peak_concentration": 1.8}}))
+        session.add(DuelMapAnalysis(revision_hash=d1, mods="NFHR", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=5.9, features={"effective": {"ar": 10.0, "cs": 5.46}}))
+
+        # AUTO_ASSIGNED confident DT1 map with length < 105s -> excluded by slot_warnings
+        d2 = f"{1002:032x}"
+        session.add(DuelMapRevision(beatmap_id=1002, beatmapset_id=10020, hash=d2, status="ok", ranked_status="ranked", mapper="ShortM"))
+        session.add(DuelMapAssignment(beatmap_id=1002, slot="DT1", state="AUTO_ASSIGNED", revision_hash=d2, admitted=True, confidence=0.95, margin=0.7))
+        session.add(DuelMapAnalysis(revision_hash=d2, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=4.6, features={"effective": {"ar": 8.5, "cs": 4.0}, "length_seconds": 90.0}))
+        session.add(DuelMapAnalysis(revision_hash=d2, mods="NFDT", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.2, features={"effective": {"ar": 10.0, "cs": 4.0}, "length_seconds": 60.0}))
+
+        # HUMAN_APPROVED NM2 Cut Ver. < 120s -> barred
+        d3 = f"{1003:032x}"
+        session.add(DuelMapRevision(beatmap_id=1003, beatmapset_id=10030, hash=d3, status="ok", ranked_status="ranked", mapper="CutM", title="Song (Cut Ver.)"))
+        session.add(DuelMapAssignment(beatmap_id=1003, slot="NM2", state="HUMAN_APPROVED", revision_hash=d3, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d3, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=5.8, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 100.0}))
+
+        # Recent revealed/used duel for player 1 on 1001 and revealed-only for player 2 on 1001
+        session.add(Duel(id="hist-1", mode="rated", state=states.COMPLETED, rules_version="v1", seed="h1", finalized_at=now - timedelta(days=1)))
+        await session.flush()
+        session.add_all([
+            DuelParticipant(duel_id="hist-1", player_id=1, osu_user_id=101, side="A"),
+            DuelParticipant(duel_id="hist-1", player_id=2, osu_user_id=102, side="B"),
+        ])
+        pool = DuelPool(id="pool-hist-1", duel_id="hist-1", manifest_hash="m", catalog_version="v", analyzer_version="v",
+                        profile_versions={}, created_at=now - timedelta(days=2), revealed_at=now - timedelta(days=2, hours=1))
+        session.add(pool)
+        await session.flush()
+        session.add(DuelPoolEntry(pool_id="pool-hist-1", slot="NM1", beatmap_id=1001, revision_hash=d1, mods=["NF"],
+                                  metrics_snapshot={}, review_state="HUMAN_APPROVED", used=True))
+        await session.commit()
+
+        history = await _player_history(session, (1, 2), now)
+        candidates = await catalogue(session, history=history)
+
+    added = [c for c in candidates if c.beatmap_id >= 1000]
+    assert [(c.beatmap_id, c.slot, c.secondary) for c in added] == [(1001, "NM1", False)]
+    c = added[0]
+    assert c.peak_ratio == pytest.approx(1.8)
+    assert c.played_days == (2, 2)
+    assert c.revealed_days == (2, 2)

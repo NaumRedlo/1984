@@ -9,7 +9,7 @@ from services.duels import balance, catalog, generator, importer, mirrors, tags
 from services.duels.features import FEATURE_VERSION, analyse
 from services.duels.generator import Candidate, SLOT_MODS
 from services.duels.osu_file import OsuFileError, parse
-from services.duels.rules import in_catalogue
+from services.duels.rules import in_catalogue, min_length_for
 from utils.logger import get_logger
 from utils.timeutils import utcnow
 
@@ -39,8 +39,19 @@ def predicted(model, revision, analyses) -> Optional[Candidate]:
     measured = analyses.get("".join(SLOT_MODS[prediction.slot]))
     if measured is None or not in_catalogue(measured.stars) or catalog.barred(revision, length=length) or catalog.doubted(revision, length=length):
         return None
+    if catalog.slot_warnings(
+        prediction.slot,
+        revision,
+        plain.features,
+        hr.features,
+        stars=float(measured.stars),
+        check_short_min=15.0,
+    ):
+        return None
+    peak = ((plain.features or {}).get("strain") or {}).get("peak_concentration")
     return Candidate(int(revision.beatmap_id), int(revision.beatmapset_id), revision.mapper or "", prediction.slot,
-                     float(measured.stars), "confident", prediction.probability, revision.hash, source="model", model_version=model.version)
+                     float(measured.stars), "confident", prediction.probability, revision.hash, peak_ratio=peak,
+                     source="model", model_version=model.version)
 
 
 async def cached(factory, model, blocked: set[int]) -> list[Candidate]:
@@ -61,7 +72,9 @@ async def cached(factory, model, blocked: set[int]) -> list[Candidate]:
 
 
 async def inspect(factory, fetch, osu, folder, entry, model) -> Optional[Candidate]:
-    if not importer.suitable(entry):
+    if (not importer.suitable(entry)
+            or tags.doubted(entry.get("title"), entry.get("version"), length=entry.get("length"))
+            or tags.tagged_short({"raw": entry.get("tags") or ""}, length=entry.get("length"))):
         return None
     async with factory() as session:
         if entry["beatmap_id"] in await excluded(session):
@@ -93,6 +106,8 @@ async def inspect(factory, fetch, osu, folder, entry, model) -> Optional[Candida
         analyses[mods] = DuelMapAnalysis(revision_hash=digest, mods=mods, engine_version=importer.ENGINE_VERSION,
                                        feature_version=FEATURE_VERSION, model_version=model.version, stars=stars, features=features)
     candidate = predicted(model, revision, analyses)
+    if candidate is not None and entry.get("length") and float(entry["length"]) < min_length_for(candidate.slot):
+        return None
     async with factory() as session:
         if entry["beatmap_id"] in await excluded(session):
             return None

@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from db.models.duel import (Duel, DuelAttempt, DuelAudit, DuelBalanceReview, DuelDeadline, DuelEvent, DuelFeedback, DuelModelVersion, DuelParticipant,
                             DuelPool, DuelPoolEntry, DuelRole, DuelRoom, DuelRound)
@@ -13,8 +13,7 @@ from services.duels import balance, catalog, importer, states
 from services.duels.features import FEATURE_VERSION
 from services.duels.generator import SLOT_MODS
 from services.duels.osu_file import revision_meta
-from services.duels.rules import SLOTS, RESERVE_SLOTS, STARS_MOST, in_catalogue, reserved
-from services.duels.slot_model import hd2_ar_limit
+from services.duels.rules import HR2_CS_LIMIT, PEAK_LIMIT, RESERVE_SLOTS, SHORT_DEFAULT, SHORT_LIMITS, SLOTS, STARS_MOST, in_catalogue, reserved
 from utils.timeutils import utcnow
 
 BANDS = (5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5)
@@ -75,9 +74,9 @@ async def _latest(session, columns, wanted) -> dict[tuple[str, str], Any]:
     found: dict[tuple[str, str], Any] = {}
     for digests in _chunks({digest for digest, _ in pairs}):
         rows = (await session.execute(select(DuelMapAnalysis.revision_hash, DuelMapAnalysis.mods, *columns)
-                                      .where(DuelMapAnalysis.revision_hash.in_(digests), DuelMapAnalysis.mods.in_({mods for _, mods in pairs}),
-                                             DuelMapAnalysis.feature_version == FEATURE_VERSION)
-                                      .order_by(DuelMapAnalysis.created_at, DuelMapAnalysis.id))).all()
+                                      .where(DuelMapAnalysis.revision_hash.in_(digests), DuelMapAnalysis.mods.in_({mods for _, mods in pairs}))
+                                      .order_by(case((DuelMapAnalysis.feature_version == FEATURE_VERSION, 1), else_=0),
+                                                DuelMapAnalysis.created_at, DuelMapAnalysis.id))).all()
         for row in rows:
             if (row[0], row[1]) in pairs:
                 found[(row[0], row[1])] = row[2]
@@ -324,16 +323,51 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
         unsure = (await session.execute(select(DuelMapAssignment, DuelMapRevision).join(DuelMapRevision, current, isouter=True)
                                         .where(DuelMapAssignment.state == catalog.AUTO_ASSIGNED, DuelMapAssignment.admitted.is_(True))
                                         .order_by(DuelMapAssignment.margin, DuelMapAssignment.confidence))).all()
+        waiting = (await session.execute(select(DuelMapAssignment, DuelMapRevision).join(DuelMapRevision, current, isouter=True)
+                                         .where(DuelMapAssignment.state == catalog.UNASSIGNED, DuelMapAssignment.admitted.is_(True))
+                                         .order_by(DuelMapAssignment.updated_at))).all()
+        pre_wanted: set[tuple[str, str]] = set()
+        for assignment, _ in unsure:
+            if int(assignment.beatmap_id) not in seen and assignment.revision_hash:
+                pre_wanted.add((assignment.revision_hash, importer.SEEN_AS))
+                pre_wanted.add((assignment.revision_hash, "NFHR"))
+                if assignment.slot:
+                    pre_wanted.add((assignment.revision_hash, catalogue_mods(assignment.slot)))
+        for assignment, _ in waiting:
+            if assignment.revision_hash:
+                pre_wanted.add((assignment.revision_hash, importer.SEEN_AS))
+        pre_analyses = await _analyses(session, pre_wanted)
         unsure_candidates = []
         for assignment, revision in unsure:
-            if int(assignment.beatmap_id) in seen or (revision is not None and catalog.barred(revision)):
+            if int(assignment.beatmap_id) in seen:
                 continue
-            doubted = revision is not None and catalog.doubted(revision)
-            if not doubted and catalog.confidence_level(assignment.confidence, assignment.margin) == "confident":
+            digest = assignment.revision_hash or (revision.hash if revision is not None else None)
+            plain_row = pre_analyses.get((digest, importer.SEEN_AS)) if digest else None
+            hr_row = pre_analyses.get((digest, "NFHR")) if digest else None
+            slot_row = pre_analyses.get((digest, catalogue_mods(assignment.slot))) if digest and assignment.slot else None
+            plain = plain_row.features if plain_row is not None else None
+            hr = hr_row.features if hr_row is not None else None
+            length_val = (plain or {}).get("length_seconds")
+            if revision is not None and catalog.barred(revision, length=length_val):
                 continue
-            unsure_candidates.append((assignment, revision, doubted))
+            doubted = revision is not None and catalog.doubted(revision, length=length_val)
+            stars = slot_row.stars if slot_row is not None else (plain_row.stars if plain_row is not None else None)
+            rule_warnings = catalog.slot_warnings(
+                assignment.slot,
+                revision,
+                plain,
+                hr,
+                stars=stars,
+                settings=settings_of(digest) if plain is None else None,
+            )
+            uncertain = catalog.confidence_level(assignment.confidence, assignment.margin) != "confident"
+            if not doubted and not uncertain and not rule_warnings:
+                continue
+            reason = "doubted" if doubted else ("uncertain_rules" if rule_warnings and not uncertain else "uncertain")
+            unsure_candidates.append((assignment, revision, doubted, bool(rule_warnings), reason))
         unsure_candidates.sort(key=lambda row: (
             not row[2],
+            not row[3],
             row[0].margin if row[0].margin is not None else 1.0,
             row[0].confidence if row[0].confidence is not None else 1.0,
         ))
@@ -342,19 +376,19 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
             lambda row: row[0].slot,
             lambda slot: (slot_counts.get(slot, 0), slot),
         )
-        for assignment, revision, doubted in unsure_balanced:
+        for assignment, revision, _, _, reason in unsure_balanced:
             if len(found) >= QUEUE_MOST:
                 break
             if int(assignment.beatmap_id) in seen:
                 continue
             seen.add(int(assignment.beatmap_id))
-            found.append(({"kind": "review", "id": None, "reason": "doubted" if doubted else "uncertain", "since": _stamp(assignment.updated_at), "slot": assignment.slot,
+            found.append(({"kind": "review", "id": None, "reason": reason, "since": _stamp(assignment.updated_at), "slot": assignment.slot,
                            **_graded(assignment), "state": assignment.state, "opinions": True, "feedback": None},
                           int(assignment.beatmap_id), assignment.revision_hash, assignment.slot))
-        waiting = (await session.execute(select(DuelMapAssignment, DuelMapRevision).join(DuelMapRevision, current, isouter=True)
-            .where(DuelMapAssignment.state == catalog.UNASSIGNED, DuelMapAssignment.admitted.is_(True))
-            .order_by(DuelMapAssignment.updated_at))).all()
-        waiting = [row for row in waiting if row[1] is None or not catalog.barred(row[1])]
+        def _plain_length(digest: Optional[str]) -> Optional[float]:
+            row = pre_analyses.get((digest, importer.SEEN_AS)) if digest else None
+            return (row.features or {}).get("length_seconds") if row is not None else None
+        waiting = [row for row in waiting if row[1] is None or not catalog.barred(row[1], length=_plain_length(row[0].revision_hash or row[1].hash))]
         waiting = [assignment for assignment, _ in sorted(waiting, key=lambda row: not ((row[1].tags if row[1] is not None else None) or {}).get("tournaments"))][:max(0, QUEUE_MOST - len(found))]
         for assignment in waiting:
             if int(assignment.beatmap_id) in seen:
@@ -376,7 +410,8 @@ async def queue(factory, actor: int, owners: tuple[int, ...] = (), model=None) -
                 hr_row.features if hr_row is not None else None,
                 feedback.get(beatmap, []),
                 stars=described.get("stars"),
-            ) if slot else []
+                settings=described.get("settings"),
+            )
             if task["opinions"]:
                 task["opinions"] = _opinion(feedback.get(beatmap, []), played.get(beatmap, 0))
             if task["feedback"]:
@@ -388,45 +423,18 @@ async def coverage(factory, actor: int, owners: tuple[int, ...] = ()) -> dict[st
         await balance._allowed(session, actor, balance.BALANCE_REVIEWER, owners)
         return await counted(session)
 
-def catalogue_level(assignment, revision):
+def catalogue_level(assignment, revision, length: Optional[float] = None):
     if reserved(assignment.slot or ""):
-        if assignment.state == catalog.HUMAN_APPROVED and assignment.admitted and revision is not None and revision.status == "ok" and not catalog.barred(revision):
+        if assignment.state == catalog.HUMAN_APPROVED and assignment.admitted and revision is not None and revision.status == "ok" and not catalog.barred(revision, length=length):
             return "human"
         return None
-    return catalog.playable(assignment, revision)
-
-
-HD2_AR_LIMIT = 8.5
-HR2_CS_LIMIT = 6.0
-PEAK_LIMIT = 2.5
-SHORT_LIMITS = {"DT": 105.0, "TB": 180.0}
-SHORT_DEFAULT = 75.0
+    return catalog.playable(assignment, revision, length=length)
 
 
 def audit_map(slot: str, revision: Optional[DuelMapRevision], plain: Optional[dict[str, Any]],
               hr: Optional[dict[str, Any]], feedback: list[DuelFeedback],
-              stars: Optional[float] = None) -> list[str]:
-    warnings: list[str] = []
-    length = (plain or {}).get("length_seconds")
-    length_val = float(length) if isinstance(length, (int, float)) and float(length) > 0 else None
-    if revision is not None and catalog.doubted(revision, length=length_val):
-        warnings.append("trimmed")
-    plain_eff = (plain or {}).get("effective") or {}
-    hr_eff = (hr or {}).get("effective") or {}
-    ar = plain_eff.get("ar")
-    if slot == "HD2" and isinstance(ar, (int, float)) and float(ar) > hd2_ar_limit(stars):
-        warnings.append("ar_high")
-    hr_cs = hr_eff.get("cs")
-    if hr_cs is None and isinstance(plain_eff.get("cs"), (int, float)):
-        hr_cs = min(10.0, float(plain_eff["cs"]) * 1.3)
-    if slot == "HR2" and isinstance(hr_cs, (int, float)) and float(hr_cs) < HR2_CS_LIMIT - 1e-6:
-        warnings.append("cs_low")
-    min_len = SHORT_LIMITS.get(slot[:2], SHORT_DEFAULT)
-    if length_val is not None and length_val < min_len:
-        warnings.append("short")
-    peak = ((plain or {}).get("strain") or {}).get("peak_concentration")
-    if isinstance(peak, (int, float)) and float(peak) > PEAK_LIMIT:
-        warnings.append("spiky")
+              stars: Optional[float] = None, settings: Optional[dict[str, Any]] = None) -> list[str]:
+    warnings = catalog.slot_warnings(slot, revision, plain, hr, stars=stars, settings=settings)
     fits = sum(1 for row in feedback if row.fit_label == "fits")
     off = sum(1 for row in feedback if row.fit_label == "off")
     if off >= 2 and off / max(1, fits + off) > 0.25:
@@ -489,14 +497,18 @@ async def counted(session) -> dict[str, Any]:
                 wanted_analyses.add((revision.hash, catalogue_mods(slot)))
     analyses = await _analyses(session, wanted_analyses)
     feedback = await _feedback(session, [int(assignment.beatmap_id) for assignment, _, _, _ in listed])
-    for assignment, revision, level, secondary in listed:
+    for assignment, revision, _, secondary in listed:
+        plain_row = analyses.get((revision.hash, importer.SEEN_AS))
+        plain_length = (plain_row.features or {}).get("length_seconds") if plain_row is not None else None
+        level = catalogue_level(assignment, revision, length=plain_length)
+        if level is None:
+            continue
         own_row = analyses.get((revision.hash, catalogue_mods(assignment.slot)))
         own = own_row.stars if own_row is not None else None
         if not in_catalogue(own):
             continue
         band = band_of(float(own))
         grid[assignment.slot][band] += 1
-        plain_row = analyses.get((revision.hash, importer.SEEN_AS))
         hr_row = analyses.get((revision.hash, "NFHR"))
         warnings = audit_map(
             assignment.slot,
@@ -555,7 +567,8 @@ async def inspect_map(factory, actor: int, beatmap_id: int, owners: tuple[int, .
             hr_row.features if hr_row is not None else None,
             fb_rows,
             stars=described.get("stars"),
-        ) if assignment.slot else []
+            settings=described.get("settings"),
+        )
         return {"kind": "review", "id": None, "reason": "manual", "slot": assignment.slot, "secondary": catalog.secondary_of(assignment),
                 **_graded(assignment), "state": assignment.state, "map": described,
                 "opinions": _opinion(fb_rows, played), "warnings": warnings}
@@ -600,6 +613,9 @@ async def coverage_cell(factory, actor: int, slot: str, band: int, owners: tuple
         for assignment, revision, level in listed:
             own = stars[(revision.hash, catalogue_mods(slot))]
             plain_row = seen.get((revision.hash, importer.SEEN_AS))
+            plain_length = (plain_row.features or {}).get("length_seconds") if plain_row is not None else None
+            if catalogue_level(assignment, revision, length=plain_length) is None:
+                continue
             hr_row = seen.get((revision.hash, "NFHR"))
             warnings = audit_map(
                 slot,

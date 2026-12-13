@@ -30,9 +30,9 @@ DESCRIBED_MOST = 2048
 described_sets: dict[int, str] = {}
 TOURNAMENT = re.compile(r"(owc20\d\d|moe20\d\d|roundtable\d*|trt\d*|perennial\d*)")
 PIECE = re.compile(r"((?:nm|hd|hr|dt|fm)[1-9]|qualifiers?|quals|qlf|ro\d+|quarterfinals?|qf|semifinals?|sf|grandfinals?|gf|finals?|tiebreaker|tb|f)")
-TRIMMED = re.compile(r"\bsp(?:ee|e)d\s*up|\btv\s*(?:size|ver)")
-CUT_VER = re.compile(r"\bcut\s*ver|[(\[]\s*cut\s*[)\]]")
-DOUBTED = re.compile(r"\btv\s*edit|\bshort\s*(?:ver|edit|cut|size)|\b(?:game|movie|anime)\s*(?:ver|size|edit|cut)|\bnightcore\b|[(\[]\s*short\s*[)\]]")
+TRIMMED = re.compile(r"\bsp(?:ee|e)d[\s_-]*up|\btv[\s_-]*(?:size|ver)")
+CUT_VER = re.compile(r"\bcut[\s_-]*ver|[(\[]\s*cut\s*[)\]]")
+DOUBTED = re.compile(r"\btv[\s_-]*edit|\bshort[\s_-]*(?:ver|edit|cut|size)|\b(?:game|movie|anime)[\s_-]*(?:ver|size|edit|cut)|\bnightcore\b|[(\[]\s*short\s*[)\]]")
 CUT_MIN_SECONDS = 120.0
 
 def _tournament(word: str) -> str:

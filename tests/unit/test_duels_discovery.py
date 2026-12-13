@@ -83,3 +83,42 @@ def test_an_unseen_map_goes_unreviewed_only_with_a_name_that_raises_no_doubt(tit
     revision = SimpleNamespace(status="ok", ranked_status="ranked", title=title, version=version, tags={"raw": raw}, beatmap_id=7, beatmapset_id=70, mapper="Meg", hash="a" * 32)
     analysis = SimpleNamespace(features={"effective": {"ar": 9, "cs": 5.2}}, stars=6.5)
     assert (discovery.predicted(Sure(), revision, {"NF": analysis, "NFHR": analysis, "NFDT": analysis}) is not None) is played
+
+
+@pytest.mark.parametrize("slot,ar,cs,length,peak,allowed", [
+    ("DT1", 9.0, 4.0, 120.0, 1.7, True),
+    ("DT1", 9.0, 4.0, 90.0, 1.7, False),
+    ("TB", 9.0, 4.0, 160.0, 1.7, False),
+    ("HD2", 8.7, 4.0, 140.0, 1.7, False),
+    ("HR2", 9.0, 5.8, 140.0, 1.7, False),
+    ("NM1", 9.0, 4.0, 140.0, 3.0, False),
+])
+def test_unseen_maps_enforce_deterministic_slot_rules_and_populate_peak(slot, ar, cs, length, peak, allowed):
+    class Sure(Model):
+        version = "slots-test"
+
+        def predict(self, *args, **kwargs):
+            return SimpleNamespace(slot=slot, probability=0.95, margin=0.9)
+
+    revision = SimpleNamespace(status="ok", ranked_status="ranked", title="Clean", version="Insane",
+                             tags={"raw": ""}, beatmap_id=8, beatmapset_id=80, mapper="Meg", hash="b" * 32)
+    plain = SimpleNamespace(features={"effective": {"ar": ar, "cs": 4.0}, "length_seconds": length,
+                                      "strain": {"peak_concentration": peak}}, stars=5.8)
+    hr = SimpleNamespace(features={"effective": {"ar": 10.0, "cs": cs}}, stars=6.2)
+    slotted = SimpleNamespace(features=plain.features, stars=6.4)
+    found = discovery.predicted(Sure(), revision, {"NF": plain, "NFHR": hr, "NFHD": slotted, "NFDT": slotted})
+    assert (found is not None) is allowed
+    if found is not None:
+        assert found.peak_ratio == pytest.approx(peak)
+
+
+async def test_inspect_rejects_doubted_and_short_for_predicted_slot(factory, tmp_path, monkeypatch):
+    async def fetch(*args):
+        return "fixture", _map(93)
+
+    monkeypatch.setattr(mirrors, "fetch_osu", fetch)
+    doubted_entry = dict(beatmap_id=93, beatmapset_id=93, status="ranked", length=120, stars=5.0, title="Song [Short-Ver]")
+    assert await discovery.inspect(factory, None, Osu(), str(tmp_path), doubted_entry, Model()) is None
+
+    short_entry = dict(beatmap_id=94, beatmapset_id=94, status="ranked", length=90, stars=5.0, title="Clean")
+    assert await discovery.inspect(factory, None, Osu(), str(tmp_path), short_entry, Model()) is None

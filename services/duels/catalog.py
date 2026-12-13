@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from db.models.duel_catalog import DuelAssignmentLog, DuelMapAssignment, DuelMapRevision
 from services.duels import tags
-from services.duels.rules import SLOTS, reserved
+from services.duels.rules import HR2_CS_LIMIT, PEAK_LIMIT, SLOTS, min_length_for, reserved
 from utils.timeutils import utcnow
 
 UNASSIGNED = "UNASSIGNED"
@@ -264,13 +264,51 @@ def barred(revision_row: DuelMapRevision, length: Optional[float] = None) -> boo
 def doubted(revision_row: DuelMapRevision, length: Optional[float] = None) -> bool:
     return tags.doubted(revision_row.title, revision_row.version, length=length) or tags.tagged_short(revision_row.tags, length=length)
 
-def playable(row: DuelMapAssignment, revision_row: Optional[DuelMapRevision], trusted: Optional[frozenset[str]] = None) -> Optional[str]:
-    if row.slot not in SLOTS or not row.admitted or revision_row is None or revision_row.status != "ok" or barred(revision_row):
+def playable(row: DuelMapAssignment, revision_row: Optional[DuelMapRevision], trusted: Optional[frozenset[str]] = None,
+             length: Optional[float] = None) -> Optional[str]:
+    if row.slot not in SLOTS or not row.admitted or revision_row is None or revision_row.status != "ok" or barred(revision_row, length=length):
         return None
     if revision_row.ranked_status != "ranked" and row.state != HUMAN_APPROVED:
         return None
     if row.state == HUMAN_APPROVED:
         return "human"
-    if row.state == AUTO_ASSIGNED and (trusted is None or row.slot in trusted) and not doubted(revision_row):
+    if row.state == AUTO_ASSIGNED and (trusted is None or row.slot in trusted) and not doubted(revision_row, length=length):
         return confidence_level(row.confidence, row.margin)
     return None
+
+
+def slot_warnings(slot: Optional[str], revision: Optional[DuelMapRevision], plain: Optional[dict[str, Any]],
+                  hr: Optional[dict[str, Any]], *, stars: Optional[float] = None,
+                  settings: Optional[dict[str, Any]] = None, length_override: Optional[float] = None,
+                  check_short_min: float = 0.0) -> list[str]:
+    """Return deterministic slot-rule violations (excluding reviewer/player feedback)."""
+    from services.duels.slot_model import hd2_ar_limit
+
+    warnings: list[str] = []
+    raw_length = length_override if isinstance(length_override, (int, float)) and float(length_override) > 0 else (plain or {}).get("length_seconds")
+    length_val = float(raw_length) if isinstance(raw_length, (int, float)) and float(raw_length) > 0 else None
+    if revision is not None and (barred(revision, length=length_val) or doubted(revision, length=length_val)):
+        warnings.append("trimmed")
+    plain_eff = (plain or {}).get("effective") or {}
+    hr_eff = (hr or {}).get("effective") or {}
+    ar = plain_eff.get("ar")
+    if ar is None and settings is not None:
+        ar = settings.get("ar")
+    if slot == "HD2" and isinstance(ar, (int, float)) and float(ar) > hd2_ar_limit(stars):
+        warnings.append("ar_high")
+    hr_cs = hr_eff.get("cs")
+    if hr_cs is None:
+        base_cs = plain_eff.get("cs")
+        if base_cs is None and settings is not None:
+            base_cs = settings.get("cs")
+        if isinstance(base_cs, (int, float)):
+            hr_cs = min(10.0, float(base_cs) * 1.3)
+    if slot == "HR2" and isinstance(hr_cs, (int, float)) and float(hr_cs) < HR2_CS_LIMIT - 1e-6:
+        warnings.append("cs_low")
+    min_len = min_length_for(slot)
+    if length_val is not None and length_val >= check_short_min and length_val < min_len:
+        warnings.append("short")
+    peak = ((plain or {}).get("strain") or {}).get("peak_concentration")
+    if isinstance(peak, (int, float)) and float(peak) > PEAK_LIMIT:
+        warnings.append("spiky")
+    return warnings

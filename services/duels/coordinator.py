@@ -1,3 +1,4 @@
+from dataclasses import replace
 import secrets
 from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
@@ -38,7 +39,53 @@ async def measured_profiles(factory, people: list[DuelParticipant]) -> tuple[dic
                 found.append(skills)
     return found[0], found[1]
 
-async def catalogue(session, trusted: Optional[frozenset[str]] = None) -> list[Candidate]:
+async def _latest_analysis(session, digest: str, mods: str, *, need_stars: bool = False) -> Optional[DuelMapAnalysis]:
+    query = select(DuelMapAnalysis).where(DuelMapAnalysis.revision_hash == digest, DuelMapAnalysis.mods == mods)
+    if need_stars:
+        query = query.where(DuelMapAnalysis.stars.is_not(None))
+    return await session.scalar(
+        query.order_by(case((DuelMapAnalysis.feature_version == FEATURE_VERSION, 0), else_=1),
+                       DuelMapAnalysis.created_at.desc()).limit(1)
+    )
+
+
+async def _player_history(
+    session, player_ids: tuple[int, int], now: datetime
+) -> dict[int, tuple[tuple[Optional[int], Optional[int]], tuple[Optional[int], Optional[int]]]]:
+    if not player_ids:
+        return {}
+    cutoff = now - timedelta(days=generator.RECENT_DAYS)
+    rows = (await session.execute(
+        select(DuelParticipant.player_id, DuelPoolEntry.beatmap_id, DuelPoolEntry.used, DuelPool.revealed_at)
+        .join(DuelPool, DuelPool.duel_id == DuelParticipant.duel_id)
+        .join(DuelPoolEntry, DuelPoolEntry.pool_id == DuelPool.id)
+        .where(
+            DuelParticipant.player_id.in_(set(player_ids)),
+            DuelPool.revealed_at.is_not(None),
+            DuelPool.revealed_at >= cutoff,
+        )
+    )).all()
+    sides: dict[int, list[list[Optional[int]]]] = {}
+    for player_id, beatmap_id, used, revealed_at in rows:
+        days = max(0, int((now - revealed_at).total_seconds() // 86400))
+        entry = sides.setdefault(int(beatmap_id), [[None, None], [None, None]])
+        for idx, pid in enumerate(player_ids):
+            if int(player_id) == pid:
+                if used and (entry[0][idx] is None or days < entry[0][idx]):
+                    entry[0][idx] = days
+                if entry[1][idx] is None or days < entry[1][idx]:
+                    entry[1][idx] = days
+    return {
+        beatmap_id: ((pair[0][0], pair[0][1]), (pair[1][0], pair[1][1]))
+        for beatmap_id, pair in sides.items()
+    }
+
+
+async def catalogue(
+    session,
+    trusted: Optional[frozenset[str]] = None,
+    history: Optional[dict[int, tuple[tuple[Optional[int], Optional[int]], tuple[Optional[int], Optional[int]]]]] = None,
+) -> list[Candidate]:
     rows = (await session.execute(
         select(DuelMapAssignment, DuelMapRevision)
         .join(DuelMapRevision, (DuelMapRevision.beatmap_id == DuelMapAssignment.beatmap_id)
@@ -47,30 +94,39 @@ async def catalogue(session, trusted: Optional[frozenset[str]] = None) -> list[C
     )).all()
     found = []
     for assignment, revision in rows:
-        level = catalog.playable(assignment, revision, trusted)
+        if catalog.playable(assignment, revision, trusted) is None:
+            continue
+        plain_row = await _latest_analysis(session, revision.hash, "NF")
+        plain_features = plain_row.features if plain_row is not None else None
+        plain_length = (plain_features or {}).get("length_seconds")
+        level = catalog.playable(assignment, revision, trusted, length=plain_length)
         if level is None:
             continue
+        hr_row = await _latest_analysis(session, revision.hash, "NFHR")
+        hr_features = hr_row.features if hr_row is not None else None
         from services.duels import balance
         opinion = await balance.weigh(session, int(assignment.beatmap_id))
+        played_days, revealed_days = (history or {}).get(int(assignment.beatmap_id), ((None, None), (None, None)))
         extra = catalog.secondary_of(assignment) if assignment.state == catalog.HUMAN_APPROVED else None
         for slot, secondary in ((assignment.slot, False), (extra, True)):
             if slot not in SLOT_MODS:
                 continue
-            analysis = await session.scalar(select(DuelMapAnalysis).where(DuelMapAnalysis.revision_hash == revision.hash,
-                                                                         DuelMapAnalysis.mods == "".join(SLOT_MODS[slot]),
-                                                                         DuelMapAnalysis.stars.is_not(None))
-                                            .order_by(case((DuelMapAnalysis.feature_version == FEATURE_VERSION, 0), else_=1),
-                                                      DuelMapAnalysis.created_at.desc()).limit(1))
+            analysis = await _latest_analysis(session, revision.hash, "".join(SLOT_MODS[slot]), need_stars=True)
             if analysis is None or not in_catalogue(analysis.stars):
                 continue
-            peak = None
-            windows = (analysis.features or {}).get("aim_windows") or {}
-            if windows.get("2s") and windows.get("10s"):
-                peak = windows["2s"].get("max", 0.0) / max(windows["10s"].get("p90", 0.0), 0.01)
+            if (assignment.state == catalog.AUTO_ASSIGNED or secondary) and catalog.slot_warnings(
+                slot, revision, plain_features, hr_features, stars=float(analysis.stars), check_short_min=15.0
+            ):
+                continue
+            peak = ((plain_features or {}).get("strain") or {}).get("peak_concentration")
+            if peak is None:
+                windows = (analysis.features or {}).get("aim_windows") or {}
+                if windows.get("2s") and windows.get("10s"):
+                    peak = windows["2s"].get("max", 0.0) / max(windows["10s"].get("p90", 0.0), 0.01)
             found.append(Candidate(feedback=balance.cost_of(opinion["q_bad"]), beatmap_id=int(assignment.beatmap_id),
                                    beatmapset_id=int(revision.beatmapset_id or assignment.beatmap_id), mapper=revision.mapper or "", slot=slot,
                                    stars=float(analysis.stars), level=level, confidence=assignment.confidence, revision=revision.hash,
-                                   peak_ratio=peak, secondary=secondary))
+                                   peak_ratio=peak, played_days=played_days, revealed_days=revealed_days, secondary=secondary))
     return found
 
 class Coordinator:
@@ -145,10 +201,14 @@ class Coordinator:
         people = [participant for participant, _ in await self._people(duel_id)]
         from services.duels import balance
 
+        now = utcnow()
+        ordered_people = sorted(people, key=lambda person: person.side or "")
+        player_ids = (int(ordered_people[0].player_id), int(ordered_people[1].player_id)) if len(ordered_people) >= 2 else None
         trusted = await balance.trusted_slots(self.factory)
         async with self.factory() as session:
             duel = await session.get(Duel, duel_id)
-            candidates = await catalogue(session, trusted)
+            history = await _player_history(session, player_ids, now) if player_ids is not None else {}
+            candidates = await catalogue(session, trusted, history=history)
         if duel is None or duel.state not in (states.ACCEPTED, states.GENERATING_POOL):
             return
         first, second = await self.profiles(self.factory, people)
@@ -159,6 +219,12 @@ class Coordinator:
             try:
                 unseen = [found for found in await discovery.candidates(self.factory, self.osu, trusted_aims, duel.seed)
                           if found.slot in trusted]
+                if history and unseen:
+                    unseen = [
+                        replace(found, played_days=history[found.beatmap_id][0], revealed_days=history[found.beatmap_id][1])
+                        if found.beatmap_id in history else found
+                        for found in unseen
+                    ]
             except Exception as exc:
                 logger.warning("duel discovery failed for %s; falling back to catalogue: %s", duel_id, exc)
         pool = None

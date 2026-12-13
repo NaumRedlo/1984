@@ -1,3 +1,5 @@
+from typing import Optional
+
 RULES_VERSION = "duels-v1"
 
 PARAMETERS = {
@@ -43,3 +45,12 @@ def in_catalogue(stars) -> bool:
     return stars is not None and STARS_LEAST <= float(stars) <= STARS_MOST
 
 MODES = ("direct", "rated")
+
+HR2_CS_LIMIT = 6.0
+PEAK_LIMIT = 2.5
+SHORT_LIMITS = {"DT": 105.0, "TB": 180.0}
+SHORT_DEFAULT = 75.0
+
+
+def min_length_for(slot: Optional[str]) -> float:
+    return SHORT_LIMITS.get(slot[:2], SHORT_DEFAULT) if slot else SHORT_DEFAULT

@@ -521,3 +521,59 @@ async def test_cut_ver_exemption_hd2_ar_tiers_and_balanced_queue_with_audit(fact
     assert "spiky" in by_id[313]["warnings"]
     assert "cs_low" in by_id[315]["warnings"]
     assert by_id[316]["warnings"] == []
+
+
+async def test_audit_covers_older_feature_versions_unassigned_confident_violations_and_cut_ver(factory):
+    async with factory() as session:
+        # Map analyzed only under an older feature_version must still be counted and audited
+        d_old = f"{401:032x}"
+        session.add(DuelMapRevision(beatmap_id=401, beatmapset_id=4010, hash=d_old, status="ok", ranked_status="ranked", mapper="OldM"))
+        session.add(DuelMapAssignment(beatmap_id=401, slot="HD2", state="HUMAN_APPROVED", revision_hash=d_old, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_old, mods="NF", engine_version="t", feature_version="features-old", model_version="none",
+                                    stars=5.8, features={"effective": {"ar": 8.9, "cs": 4.0}, "length_seconds": 140.0, "strain": {"peak_concentration": 2.8}}))
+        session.add(DuelMapAnalysis(revision_hash=d_old, mods="NFHD", engine_version="t", feature_version="features-old", model_version="none",
+                                    stars=5.8, features={"effective": {"ar": 8.9, "cs": 4.0}, "length_seconds": 140.0}))
+
+        # Confident AUTO_ASSIGNED DT1 map shorter than 105s -> enters queue under uncertain_rules with 'short' warning
+        d_short = f"{402:032x}"
+        session.add(DuelMapRevision(beatmap_id=402, beatmapset_id=4020, hash=d_short, status="ok", ranked_status="ranked", mapper="FastM"))
+        session.add(DuelMapAssignment(beatmap_id=402, slot="DT1", state="AUTO_ASSIGNED", revision_hash=d_short, admitted=True,
+                                      confidence=0.95, margin=0.6))
+        session.add(DuelMapAnalysis(revision_hash=d_short, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=4.9, features={"effective": {"ar": 8.5, "cs": 4.0}, "length_seconds": 90.0}))
+        session.add(DuelMapAnalysis(revision_hash=d_short, mods="NFDT", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.7, features={"effective": {"ar": 10.0, "cs": 4.0}, "length_seconds": 60.0}))
+
+        # Cut Ver. < 120s must be hidden from counted, coverage_cell, and queue
+        d_cut = f"{403:032x}"
+        session.add(DuelMapRevision(beatmap_id=403, beatmapset_id=4030, hash=d_cut, status="ok", ranked_status="ranked",
+                                    mapper="CutM", title="Track (Cut-Ver.)"))
+        session.add(DuelMapAssignment(beatmap_id=403, slot="NM1", state="HUMAN_APPROVED", revision_hash=d_cut, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_cut, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=6.2, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 95.0}))
+
+        # UNASSIGNED map with trimmed name and spiky strain still gets audited in queue
+        d_wait = f"{404:032x}"
+        session.add(DuelMapRevision(beatmap_id=404, beatmapset_id=4040, hash=d_wait, status="ok", ranked_status="ranked",
+                                    mapper="WaitM", title="Track (Short-Ver.)"))
+        session.add(DuelMapAssignment(beatmap_id=404, slot=None, state="UNASSIGNED", revision_hash=d_wait, admitted=True))
+        session.add(DuelMapAnalysis(revision_hash=d_wait, mods="NF", engine_version="t", feature_version=FEATURE_VERSION, model_version="none",
+                                    stars=5.9, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 120.0, "strain": {"peak_concentration": 3.2}}))
+        await session.commit()
+
+    cov = await desk.coverage(factory, 1)
+    assert cov["grid"]["HD2"][desk.band_of(5.8)] == 1
+    assert cov["grid"]["NM1"][desk.band_of(6.2)] == 1
+    cell = await desk.coverage_cell(factory, 1, "HD2", desk.band_of(5.8))
+    assert [(m["beatmap_id"], m["warnings"]) for m in cell] == [(401, ["ar_high", "spiky"])]
+    assert [m["beatmap_id"] for m in await desk.coverage_cell(factory, 1, "NM1", desk.band_of(6.2))] == [2]
+    inspected = await desk.inspect_map(factory, 1, 401)
+    assert inspected["warnings"] == ["ar_high", "spiky"]
+
+    tasks = await desk.queue(factory, 1)
+    by_id = {t["map"]["beatmap_id"]: t for t in tasks}
+    assert by_id[402]["reason"] == "uncertain_rules"
+    assert by_id[402]["warnings"] == ["short"]
+    assert 403 not in by_id
+    assert by_id[404]["reason"] == "unassigned"
+    assert by_id[404]["warnings"] == ["trimmed", "spiky"]

@@ -969,3 +969,31 @@ def test_wiki_url_conversion_title_extraction_and_table_parsing():
         ("finals", "DT2", 202, None),
         ("finals", "TB", 303, None),
     ]
+
+
+async def test_fits_slot_and_ingest_block_deterministic_rule_violations(factory, tmp_path):
+    from services.duels.slot_model import Prediction
+
+    assert not importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 100}, "DT1")
+    assert importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 105}, "DT1")
+    assert not importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 170}, "TB")
+    assert importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 180}, "TB")
+    assert not importer.fits_slot({"title": "Song (Short-Ver.)", "ar": 8.0, "cs": 4.0, "length": 150}, "NM1")
+    assert not importer.fits_slot({"tags": "tv size anime", "ar": 8.0, "cs": 4.0, "length": 150}, "NM1")
+
+    class SureShortDT:
+        version = "test"
+
+        def predict(self, *args, **kwargs):
+            return Prediction("DT1", 0.95, 0.7, {}, False)
+
+    raw = _map(59)
+
+    async def fetch(address):
+        return raw if "/osu/59" in address else None
+
+    entry = {"beatmap_id": 59, "beatmapset_id": 590, "checksum": hashlib.md5(raw).hexdigest(), "stars": 5.0, "status": "ranked", "length": 95}
+    assert await importer.ingest(factory, fetch, Osu(), entry, str(tmp_path), SureShortDT()) == "rule_blocked"
+    async with factory() as session:
+        assignment = await session.get(DuelMapAssignment, 59)
+        assert assignment.slot is None and assignment.state == "UNASSIGNED"

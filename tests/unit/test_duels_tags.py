@@ -80,3 +80,21 @@ def test_a_shortened_word_in_the_mappers_tags_is_a_doubt_and_not_a_verdict():
     assert not tags.tagged_short(tags.read("owc2024 qf nm2"))
     assert not tags.tagged_short(None)
     assert not tags.trimmed("Song", "Insane")
+
+
+@pytest.mark.parametrize("name", ["Song (TV-Size)", "Song [Sped-Up]", "Song [TV_Ver]", "Song [Speed_Up]"])
+def test_hyphenated_and_underscored_trimmed_tags_match(name):
+    assert tags.trimmed(name) is True
+
+
+@pytest.mark.parametrize("name", ["Song (Cut-Ver.)", "Song [Cut_Ver]"])
+def test_hyphenated_and_underscored_cut_ver_respects_length(name):
+    assert tags.cut_ver(name) is True
+    assert tags.trimmed(name, length=90) is True
+    assert tags.trimmed(name, length=130) is False
+    assert tags.doubted(name) is True
+
+
+@pytest.mark.parametrize("name", ["Song (Short-Ver.)", "Song [TV_Edit]", "Song (Anime-Size)"])
+def test_hyphenated_and_underscored_doubted_variants_match(name):
+    assert tags.doubted(name) is True

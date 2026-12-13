@@ -11,6 +11,7 @@ from services.duels import catalog, corpus, mirrors, tags
 from services.duels.features import FEATURE_VERSION, analyse, apply_mods
 from services.duels.generator import SLOT_MODS
 from services.duels.osu_file import OsuFileError, parse
+from services.duels.rules import HR2_CS_LIMIT, min_length_for
 from utils.timeutils import utcnow
 
 MOD_BITS = {"NF": 1, "HD": 8, "HR": 16, "DT": 64}
@@ -159,12 +160,25 @@ async def ingest(factory, fetch, osu, entry: dict[str, Any], folder: str, model=
         await catalog.admit(session, entry["beatmap_id"], digest, True, None, now)
         outcome = "no_slot" if model is not None else "unassigned"
         if prediction is not None and prediction.slot is not None:
-            try:
-                proposed = await catalog.propose(session, entry["beatmap_id"], prediction.slot, prediction.probability,
-                                                 prediction.margin, model.version, now)
-                outcome = f"proposed {proposed['slot']}" if proposed["slot"] else "below_threshold"
-            except catalog.CatalogRefusal as refusal:
-                outcome = "reserve_slot" if refusal.code == "UNKNOWN_SLOT" else refusal.code.lower()
+            slotted_mods = "".join(SLOT_MODS[prediction.slot]) if prediction.slot in SLOT_MODS else "NF"
+            slot_stars = analyses.get(slotted_mods, analyses["NF"])[1]
+            violations = catalog.slot_warnings(
+                prediction.slot,
+                made,
+                analyses["NF"][0],
+                analyses.get("NFHR", (None,))[0],
+                stars=slot_stars,
+                length_override=entry.get("length"),
+            )
+            if violations:
+                outcome = "rule_blocked"
+            else:
+                try:
+                    proposed = await catalog.propose(session, entry["beatmap_id"], prediction.slot, prediction.probability,
+                                                     prediction.margin, model.version, now)
+                    outcome = f"proposed {proposed['slot']}" if proposed["slot"] else "below_threshold"
+                except catalog.CatalogRefusal as refusal:
+                    outcome = "reserve_slot" if refusal.code == "UNKNOWN_SLOT" else refusal.code.lower()
         await session.commit()
     return outcome
 
@@ -347,25 +361,23 @@ async def _reanalysed(factory, folder: str, digest: str, wanted: list[str], now:
 HUNT_MOST = 5
 HUNT_DEPTH = 20
 DT_STARS = 1.4
-TB_MIN_LENGTH = 210
-DT_MIN_LENGTH = 75
 
 
 def fits_slot(entry: dict[str, Any], slot: str) -> bool:
     from services.duels.slot_model import hd2_ar_limit
 
+    if tags.doubted(entry.get("title"), entry.get("version"), length=entry.get("length")):
+        return False
+    if tags.tagged_short({"raw": entry.get("tags") or ""}, length=entry.get("length")):
+        return False
     ar = entry.get("ar")
     cs = entry.get("cs")
     length = int(entry.get("length") or 0)
-    if slot == "HD2":
-        return ar is None or float(ar) <= hd2_ar_limit(entry.get("stars"))
-    if slot == "HR2":
-        return cs is None or float(cs) * 1.3 >= 6.0
-    if slot == "TB":
-        return length >= TB_MIN_LENGTH
-    if slot.startswith("DT"):
-        return length >= DT_MIN_LENGTH
-    return True
+    if slot == "HD2" and ar is not None and float(ar) > hd2_ar_limit(entry.get("stars")):
+        return False
+    if slot == "HR2" and cs is not None and float(cs) * 1.3 < HR2_CS_LIMIT - 1e-6:
+        return False
+    return length >= min_length_for(slot)
 
 
 async def _osu_search(osu, least: float, most_stars: float) -> list[dict[str, Any]]:
