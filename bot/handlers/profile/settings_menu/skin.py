@@ -1,4 +1,5 @@
 import html
+import re
 
 from aiogram import F, Router, types
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -6,6 +7,9 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from bot.handlers.profile.settings_menu.common import _nav_row
 from services.render_farm import skins
 from utils.i18n import t
+from utils.ttl_cache import TTLCache
+
+_volume_prompts = TTLCache(maxsize=2000, ttl=300)
 
 router = Router(name="settings_skin")
 
@@ -25,6 +29,10 @@ def _keyboard(names: list[str], current: str, lang: str, telegram_id: int) -> In
     rows.append([
         InlineKeyboardButton(text=("✓ " if hud[key] else "") + t(f"sts.hud.{key}", lang), callback_data=f"st:hud:{key}")
         for key in skins.HUD_KEYS
+    ])
+    rows.append([
+        InlineKeyboardButton(text=f"{t('sts.volume.' + key, lang)} {value}%", callback_data=f"st:volume:{key}")
+        for key, value in skins.volumes_for(telegram_id).items()
     ])
     rows.append(_nav_row(lang))
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -67,6 +75,52 @@ async def cb_board(callback: types.CallbackQuery, lang: str = "en", **_) -> None
         skins.choose_board(callback.from_user.id, picked)
     await _show(callback, lang)
     await callback.answer(t("sts.skin.saved", lang))
+
+@router.callback_query(F.data.startswith("st:volume:"))
+async def cb_volume(callback: types.CallbackQuery, lang: str = "en", **_) -> None:
+    key = callback.data.split(":", 2)[2]
+    await callback.answer()
+    if key not in skins.VOLUME_DEFAULTS:
+        await _show(callback, lang)
+        return
+    await _ask_volume(callback, key, lang)
+
+
+async def _ask_volume(callback: types.CallbackQuery, key: str, lang: str) -> None:
+    user = callback.from_user
+    prompt = await callback.message.answer(
+        f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>, '
+        + t("sts.volume.prompt", lang, track=t("sts.volume." + key, lang)),
+        parse_mode="HTML", reply_markup=types.ForceReply(selective=True, input_field_placeholder="0–100"),
+    )
+    _volume_prompts[(callback.message.chat.id, user.id)] = (prompt.message_id, callback, key, lang)
+
+
+def _volume_reply(message: types.Message) -> bool:
+    if not message.from_user or not message.reply_to_message:
+        return False
+    pending = _volume_prompts.get((message.chat.id, message.from_user.id))
+    return pending is not None and pending[0] == message.reply_to_message.message_id
+
+
+@router.message(F.text, _volume_reply)
+async def save_volume(message: types.Message) -> None:
+    if not _volume_reply(message):
+        return
+    _, callback, key, lang = _volume_prompts.pop((message.chat.id, message.from_user.id))
+    match = re.fullmatch(r"([0-9]{1,3})\s*%?", message.text.strip())
+    if not match or int(match[1]) > 100:
+        await _ask_volume(callback, key, lang)
+        return
+    value = int(match[1])
+    try:
+        skins.set_volume(message.from_user.id, key, value)
+    except (OSError, skins.SkinError):
+        await message.answer(t("sts.volume.error", lang))
+        return
+    await _show(callback, lang)
+    await message.answer(t("sts.volume.saved", lang, track=t("sts.volume." + key, lang), value=value))
+
 
 @router.callback_query(F.data.startswith("st:hud:"))
 async def cb_hud(callback: types.CallbackQuery, lang: str = "en", **_) -> None:

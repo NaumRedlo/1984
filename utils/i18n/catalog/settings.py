@@ -8,10 +8,21 @@ CATALOG = {
     "sts.kb.account": {"en": "Account", "ru": "Аккаунт"},
     "sts.kb.title": {"en": "Titles", "ru": "Титулы"},
     "sts.kb.language": {"en": "Language", "ru": "Язык"},
-    "sts.kb.skin": {"en": "Render skin", "ru": "Скин для рендера"},
+    "sts.kb.skin": {"en": "Render settings", "ru": "Настройки рендера"},
+    "sts.volume.music": {"en": "Music", "ru": "Музыка"},
+    "sts.volume.hitsounds": {"en": "Hitsounds", "ru": "Хитсаунды"},
+    "sts.volume.prompt": {
+        "en": "reply with a whole number from 0 to 100 for “{track}”. Use 0 to mute.",
+        "ru": "укажи громкость для «{track}». Ответь целым числом от 0 до 100. При 0 звук отключён.",
+    },
+    "sts.volume.saved": {
+        "en": "{track} — {value}% for new videos.",
+        "ru": "{track} — {value}% для новых видео.",
+    },
+    "sts.volume.error": {"en": "Could not save volume.", "ru": "Не удалось сохранить громкость."},
     "sts.skin.home": {
-        "en": "🎨 <b>Render skin</b>\n\nTo render in your own skin, send an .osk or ZIP file here.\n\nYour videos are rendered in: <b>{skin}</b>\nAlways 1080p at 60 FPS. If the map has a video or a storyboard, it plays in the background instead of the blurred picture.",
-        "ru": "🎨 <b>Скин для рендера</b>\n\nЧтобы рендерить в своём скине, пришли сюда файл .osk или ZIP.\n\nСейчас твои видео рендерятся в скине: <b>{skin}</b>\nВсегда 1080p и 60 кадров. Если у карты есть видео или сториборд, они идут фоном вместо размытой картинки.",
+        "en": "🎨 <b>Render settings</b>\n\nTo render in your own skin, send an .osk or ZIP file here.\n\nYour videos are rendered in: <b>{skin}</b>\nAlways 1080p at 60 FPS. If the map has a video or a storyboard, it plays in the background instead of the blurred picture.",
+        "ru": "🎨 <b>Настройки рендера</b>\n\nЧтобы рендерить в своём скине, пришли сюда файл .osk или ZIP.\n\nСейчас твои видео рендерятся в скине: <b>{skin}</b>\nВсегда 1080p и 60 кадров. Если у карты есть видео или сториборд, они идут фоном вместо размытой картинки.",
     },
     "sts.skin.default": {"en": "Dossier Default", "ru": "Dossier Default"},
     "sts.board.global": {"en": "Global top", "ru": "Глобальный топ"},
@@ -36,7 +47,7 @@ CATALOG = {
     "sts.skin.none_here": {"en": "No other skins are on the server yet.", "ru": "Других скинов на сервере пока нет."},
     "sts.skin.saved": {"en": "Saved", "ru": "Сохранено"},
 
-    "sts.skin.uploaded": {'en': 'Skin <b>{skin}</b> is selected. Send an .osr replay to render with it. You can change the skin in sts → Render skin.', 'ru': 'Скин <b>{skin}</b> выбран. Пришли реплей .osr, чтобы отрендерить с ним видео. Изменить скин можно в sts → Скин для рендера.'},
+    "sts.skin.uploaded": {'en': 'Skin <b>{skin}</b> is selected. Send an .osr replay to render with it. You can change the skin in sts → Render settings.', 'ru': 'Скин <b>{skin}</b> выбран. Пришли реплей .osr, чтобы отрендерить с ним видео. Изменить скин можно в sts → Настройки рендера.'},
     "sts.skin.invalid": {'en': 'Could not read one skin from this archive. Send an .osk or ZIP containing one skin folder.', 'ru': 'Не удалось прочитать скин из архива. Пришли .osk или ZIP с одной папкой скина.'},
     "sts.skin.upload_failed": {'en': 'The skin could not be downloaded or saved. Try sending the file again.', 'ru': 'Не удалось скачать или сохранить скин. Попробуй прислать файл ещё раз.'},
     "sts.skin.storage_full": {'en': 'Your skin storage is full. Contact the bot administrator.', 'ru': 'Хранилище твоих скинов заполнено. Обратись к администратору бота.'},

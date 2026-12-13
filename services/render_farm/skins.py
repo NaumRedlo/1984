@@ -118,6 +118,42 @@ BOARDS = ("global", "chat", "off")
 HUD_KEYS = ("pp_counter", "strain_graph")
 HUD_DEFAULTS = {"pp_counter": True, "strain_graph": True}
 
+VOLUME_DEFAULTS = {"music": 50, "hitsounds": 50}
+
+def volumes_for(telegram_id: int) -> dict[str, int]:
+    levels = VOLUME_DEFAULTS.copy()
+    try:
+        with open(os.path.join(_personal_folder(telegram_id), "volume.json"), encoding="utf-8") as source:
+            saved = json.load(source)
+    except (OSError, ValueError, SkinError):
+        return levels
+    if isinstance(saved, dict):
+        for key in levels:
+            value = saved.get(key)
+            if type(value) is int and 0 <= value <= 100:
+                levels[key] = value
+    return levels
+
+def set_volume(telegram_id: int, key: str, value: int) -> None:
+    import tempfile
+
+    if key not in VOLUME_DEFAULTS or type(value) is not int or not 0 <= value <= 100:
+        raise SkinError("invalid")
+    levels = volumes_for(telegram_id)
+    if value == levels[key]:
+        return
+    levels[key] = value
+    root = _personal_folder(telegram_id)
+    os.makedirs(root, exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix=".volume-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as destination:
+            json.dump(levels, destination)
+        os.replace(part, os.path.join(root, "volume.json"))
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
 def _board_path(telegram_id: int) -> str:
     return os.path.join(_personal_folder(telegram_id), "board.json")
 

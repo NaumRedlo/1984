@@ -425,10 +425,46 @@ async def test_a_mania_replay_waits_for_a_worker_that_draws_mania():
     assert await line.claim("new", now=3.0, rulesets=frozenset({0, 3})) is mania
 
 
-def test_bot_renders_sound_at_four_fifths_of_the_old_level():
-    from services.render_farm.queue import STANDARD
+def test_render_volume_is_personal_and_captured_when_ordered(tmp_path, monkeypatch):
+    monkeypatch.setattr(skins, "folder", lambda: str(tmp_path))
+    first = orders.render_settings(None, 7)
+    assert (first["music"], first["hitsounds"]) == (0.5, 0.5)
+    assert "loudness" not in first
+    skins.set_volume(7, "music", 100)
+    skins.set_volume(7, "hitsounds", 0)
+    next_job = orders.render_settings({"name": "Rafis"}, 7)
+    assert (next_job["music"], next_job["hitsounds"]) == (1.0, 0.0)
+    assert first == orders.render_settings(None, 8)
+    with pytest.raises(skins.SkinError):
+        skins.set_volume(7, "unknown", 10)
 
-    assert round(10 ** ((STANDARD["loudness"] + 14.0) / 20.0), 2) == 0.79
+
+async def test_render_volume_buttons(tmp_path, monkeypatch):
+    from bot.handlers.profile.settings_menu import skin
+
+    monkeypatch.setattr(skins, "folder", lambda: str(tmp_path))
+    monkeypatch.setattr(skins, "chosen_name", AsyncMock(return_value=None))
+    user = SimpleNamespace(id=7, full_name="A & B")
+    menu = AsyncMock()
+    menu.chat = SimpleNamespace(id=-5)
+    menu.answer.side_effect = [SimpleNamespace(message_id=i) for i in (11, 12)]
+    callback = SimpleNamespace(from_user=user, data="st:volume:music", message=menu, answer=AsyncMock())
+    await skin.cb_volume(callback, lang="ru")
+    reply = SimpleNamespace(chat=menu.chat, from_user=SimpleNamespace(id=8), text="37",
+                            reply_to_message=SimpleNamespace(message_id=11), answer=AsyncMock())
+    assert not skin._volume_reply(reply)
+    reply.from_user = user
+    reply.text = "101"
+    await skin.save_volume(reply)
+    assert skins.volumes_for(7)["music"] == 50
+    assert not skin._volume_reply(reply)
+    reply.reply_to_message.message_id = 12
+    reply.text = "37%"
+    await skin.save_volume(reply)
+    rows = menu.edit_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert [button.text for button in rows[-2]] == ["Музыка 37%", "Хитсаунды 50%"]
+    assert orders.render_settings(None, 7)["music"] == 0.37
+    assert not skin._volume_reply(reply)
 
 
 async def test_the_maps_top_rides_with_the_job_in_classic_points():

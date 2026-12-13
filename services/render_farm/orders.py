@@ -78,7 +78,8 @@ def render_settings(skin: Optional[dict[str, Any]], telegram_id: Optional[int] =
         play["pp_counter"] = hud["pp_counter"]
         play["strain_graph"] = hud["strain_graph"]
         play["leaderboard"] = skins.board_for(telegram_id) != "off"
-    return {**STANDARD, "play": play}
+    volumes = skins.volumes_for(telegram_id) if telegram_id else skins.VOLUME_DEFAULTS
+    return {**STANDARD, "play": play, **{key: value / 100 for key, value in volumes.items()}}
 
 def _chat_of(message) -> Optional[int]:
     return getattr(getattr(message, "chat", None), "id", None)
