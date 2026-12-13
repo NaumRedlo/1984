@@ -254,10 +254,7 @@ async def on_tpp_page(callback: types.CallbackQuery) -> None:
     except ValueError:
         await callback.answer()
         return
-    if callback.from_user.id != uid:
-        lang = (await get_language(callback.from_user.id)).lower()
-        await callback.answer(t("tpp.not_your_plays", lang), show_alert=True)
-        return
+    # The original uid identifies the cached list, not who may turn its pages.
     payload = _get_nav(uid, nav_id)
     if not payload:
         lang = (await get_language(callback.from_user.id)).lower()
@@ -278,23 +275,21 @@ async def on_tpp_open(callback: types.CallbackQuery, osu_api_client=None, tenant
         return
     _, _, viewer_str, subject_str = parts[:4]
     try:
-        viewer_tg_id = int(viewer_str)
+        int(viewer_str)  # Legacy keyboard field, retained for compatibility.
         subject_tg_id = int(subject_str)
         ruleset = int(parts[4]) if len(parts) == 5 else 0
     except ValueError:
         await callback.answer()
         return
-    lang = (await get_language(callback.from_user.id)).lower()
-    if callback.from_user.id != viewer_tg_id:
-        await callback.answer(t("tpp.not_your_profile", lang), show_alert=True)
-        return
-    await callback.answer()
+    viewer_tg_id = callback.from_user.id
+    lang = (await get_language(viewer_tg_id)).lower()
     async with get_db_session() as session:
         user = await get_registered_user(session, subject_tg_id, tenant_chat_id)
         if not user:
             await callback.answer(t("tpp.profile_not_found", lang), show_alert=True)
             return
 
+        await callback.answer()
         tg_handle = _tg_handle(callback.from_user) if viewer_tg_id == subject_tg_id else None
         payload = await _build_payload(session, user, osu_api_client if ruleset in (1, 2, 3) else None, tg_handle,
                                        viewer_tg_id=viewer_tg_id, ruleset=ruleset)
@@ -311,17 +306,14 @@ async def on_tpp_back(callback: types.CallbackQuery, osu_api_client=None, tenant
         return
     _, _, viewer_str, subject_str = parts[:4]
     try:
-        viewer_tg_id = int(viewer_str)
+        int(viewer_str)  # Legacy keyboard field, retained for compatibility.
         subject_tg_id = int(subject_str)
         ruleset = int(parts[4]) if len(parts) == 5 else 0
     except ValueError:
         await callback.answer()
         return
-    lang = (await get_language(callback.from_user.id)).lower()
-    if callback.from_user.id != viewer_tg_id:
-        await callback.answer(t("tpp.not_your_profile", lang), show_alert=True)
-        return
-    await callback.answer()
+    viewer_tg_id = callback.from_user.id
+    lang = (await get_language(viewer_tg_id)).lower()
 
     from bot.handlers.profile.handlers import _build_page_data, _pf_keyboard
     async with get_db_session() as session:
@@ -330,6 +322,7 @@ async def on_tpp_back(callback: types.CallbackQuery, osu_api_client=None, tenant
             await callback.answer(t("tpp.profile_not_found", lang), show_alert=True)
             return
 
+        await callback.answer()
         tg_handle = _tg_handle(callback.from_user) if viewer_tg_id == subject_tg_id else None
         data = await _build_page_data(user, osu_api_client, session, tg_handle=tg_handle, viewer_tg_id=viewer_tg_id,
                                       ruleset=ruleset if ruleset in (1, 2, 3) else None)
