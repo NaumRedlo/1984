@@ -171,6 +171,17 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                  "changed": sum(a.best != b.best for a, b in zip(baseline, judged)),
                  "fixed": sum(a.best != b.best and b.best == b.truth for a, b in zip(baseline, judged)),
                  "lost": sum(a.best != b.best and a.best == a.truth for a, b in zip(baseline, judged))}
+    rejected_ex = [example for example in examples if example.slot == kamerton.OTHER]
+    known_ex = [example for example in examples if example.slot in kamerton.PARTS]
+    quality_check = None
+    if model.quality is not None and rejected_ex and known_ex:
+        caught = sum(1 for ex in rejected_ex if not model.quality.accepts(ex.plain, ex.views))
+        kept = sum(1 for ex in known_ex if model.quality.accepts(ex.plain, ex.views))
+        quality_check = {
+            "threshold": model.quality.threshold,
+            "rejected_caught": round(caught / len(rejected_ex), 4),
+            "approved_passed": round(kept / len(known_ex), 4),
+        }
     found_report = {"name": NAME, "number": number, "kind": "stacked", "maps": len(examples), "corpus": len(corpus),
                     "own": sum(1 for example in corpus if example.own),
                     "queue": sum(1 for example in examples if example.decided and example.slot != kamerton.OTHER),
@@ -181,7 +192,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
                     "temperature": round(model.slots.temperature, 4),
                     "slot_temperatures": model.slot_temperatures or {},
                     "nm3_offset": model.nm3_offset, "nm3_check": nm3_check,
-                    "quality_gate": model.quality is not None,
+                    "quality_gate": model.quality is not None, "quality_check": quality_check,
                     "gbdt_weight": round(model.gbdt_weight, 4),
                     "gbdt_rounds": len(model.gbdt.trees) if model.gbdt is not None else 0,
                     "trusted": sorted(kamerton.trusted({"test": test_summary})),

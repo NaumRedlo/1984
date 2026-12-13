@@ -18,6 +18,7 @@ PERIOD_SECONDS = PARAMETERS["rating_period_seconds"]
 EPOCH = datetime(1970, 1, 1)
 WEEK_EPOCH = datetime(1970, 1, 5)
 WEEK_SECONDS = 7 * 24 * 3600
+IDLE_PERIOD_SECONDS = WEEK_SECONDS
 
 def period_of(moment: datetime) -> int:
     return int((moment - EPOCH).total_seconds()) // PERIOD_SECONDS
@@ -59,7 +60,10 @@ async def _held(session, player_id: int, version: str) -> DuelGlicko:
 def as_rating(row: DuelGlicko, period: int) -> glicko.Rating:
     current = glicko.Rating(row.rating, row.rd, row.sigma)
     skipped = period - row.last_period - 1 if row.last_period is not None else 0
-    return glicko.idle(current, skipped) if skipped > 0 else current
+    if skipped <= 0:
+        return current
+    idle_units = (skipped * PERIOD_SECONDS) / IDLE_PERIOD_SECONDS
+    return glicko.idle(current, idle_units)
 
 async def process(factory, period: int, now: Optional[datetime] = None, version: str = VERSION) -> str:
     now = now or utcnow()

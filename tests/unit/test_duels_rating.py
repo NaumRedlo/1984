@@ -234,3 +234,17 @@ async def test_archive_does_not_assign_a_shared_period_delta_to_one_duel(factory
         info = await archive.overview(session, 1)
         assert (info["total"], info["won"]) == (2, 1)
         assert info["points"] == [1500, info["rating"]]
+
+
+def test_calibrated_rd_floor_and_weekly_idle_scaling():
+    player = glicko.Rating(1600.0, 50.0, 0.06)
+    for _ in range(30):
+        player = glicko.update(player, [glicko.Game(glicko.Rating(1600.0, 50.0), 1.0)])
+    assert player.rd >= glicko.RD_LEAST
+    assert glicko.idle(player, 0.0) == player
+
+    held = DuelGlicko(player_id=1, version=rating.VERSION, rating=1550.0, rd=100.0, sigma=0.06, last_period=100)
+    three_days = rating.as_rating(held, 100 + 1 + 72)
+    sixty_days = rating.as_rating(held, 100 + 1 + 60 * 24)
+    assert three_days.rd - 100.0 < 15.0
+    assert sixty_days.rd > three_days.rd > 100.0

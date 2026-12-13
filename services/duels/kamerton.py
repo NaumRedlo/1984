@@ -31,7 +31,8 @@ PARTS: dict[str, tuple[str, dict[str, float]]] = {
 SIGNATURES: dict[str, tuple[tuple[str, float], ...]] = {
     "aim": (("spacing_radii.median", 1.0), ("speed_px_ms.median", 1.0), ("spacing_radii.p90", 1.0), ("strain.aim", 1.0), ("patterns.jump_spacing_p90", 1.0)),
     "stream": (("tap_windows.10s.p90", 1.0), ("tap_windows.2s.p90", 1.0), ("interval_ms.median", -1.0), ("patterns.stream_spacing_p90", 1.0), ("patterns.long_stream_share", 1.0)),
-    "alt": (("patterns.alt_share", 1.0), ("sliders.speed.median", 1.0), ("sliders.speed.p90", 1.0), ("aim_windows.2s.median", 1.0)),
+    "alt": (("patterns.alt_share", 1.0), ("patterns.alt_bpm_p90", 1.0), ("patterns.alt_chain_p90", 1.0),
+            ("patterns.alt_long_share", 1.0), ("patterns.alt_slider_ratio", 1.0), ("sliders.speed.median", 1.0)),
     "speed": (("strain.speed", 1.0), ("strain.speed_aim_ratio", 1.0), ("patterns.quarter_bpm_p90", 1.0), ("patterns.long_stream_share", 1.0)),
     "burst": (("patterns.burst_share", 1.0), ("patterns.quarter_bpm_p90", 1.0), ("streams.lengths.3-5", 1.0), ("patterns.long_stream_share", -1.0)),
     "tech": (("sliders.share", 1.0), ("sliders.kick_share", 1.0), ("sliders.curvature_p90", 1.0), ("sliders.quarter_end_share", 1.0), ("strain.slider_factor", -1.0)),
@@ -287,28 +288,37 @@ class SkillLayer:
     norm: Normaliser
     weights: list[list[float]]
     bias: list[float]
+    dt_norm: Optional[Normaliser] = None
 
     @classmethod
     def fit(cls, examples: list[Example], strength: float, steps: int, rate: float, progress=None) -> "SkillLayer":
         skill_examples = [example for example in examples if example.slot in PARTS]
         norm = Normaliser.fit([vector(example.plain) for example in skill_examples])
+        dt_rows = [vector(example.views["NFDT"]) for example in skill_examples if "NFDT" in example.views]
+        dt_norm = Normaliser.fit(dt_rows) if len(dt_rows) >= 6 else None
         rows = [cls.row_of(norm, example.plain) for example in skill_examples]
         targets = [[example.skills().get(skill, 0.0) for skill in SKILLS] for example in skill_examples]
         weights = [example.weight() for example in skill_examples]
         W, b = fit_softmax(rows, targets, strength, steps, rate, progress, sample_weights=weights)
-        return cls(norm, W, b)
+        return cls(norm, W, b, dt_norm=dt_norm)
 
     @staticmethod
     def row_of(norm: Normaliser, plain: dict[str, Any]) -> list[float]:
         z = norm.apply(vector(plain))
         return z + profile(z)
 
-    def skills(self, plain: dict[str, Any]) -> list[float]:
-        row = self.row_of(self.norm, plain)
+    def _skills_with(self, norm: Normaliser, features: dict[str, Any]) -> list[float]:
+        row = self.row_of(norm, features)
         return _softmax([b + sum(w * x for w, x in zip(ws, row)) for ws, b in zip(self.weights, self.bias)])
 
+    def skills(self, plain: dict[str, Any]) -> list[float]:
+        return self._skills_with(self.norm, plain)
+
     def both(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> list[float]:
-        return self.skills(plain) + self.skills(views.get("NFDT") or plain)
+        dt_features = views.get("NFDT")
+        if dt_features is not None:
+            return self._skills_with(self.norm, plain) + self._skills_with(self.dt_norm or self.norm, dt_features)
+        return self._skills_with(self.norm, plain) * 2
 
 
 @dataclass
@@ -317,6 +327,35 @@ class QualityGate:
     weights: list[float]
     bias: float
     threshold: float = QUALITY_THRESHOLD
+
+    @classmethod
+    def calibrate_threshold(cls, norm: Normaliser, weights: list[float], bias: float,
+                            approved: list[Example], rejected: list[Example]) -> float:
+        if len(approved) < 10 or len(rejected) < QUALITY_MIN_EACH:
+            return QUALITY_THRESHOLD
+        app_probs = [
+            _sigmoid(bias + sum(w * x for w, x in zip(weights, norm.apply(seen_vector(ex.plain, ex.views)))))
+            for ex in approved
+        ]
+        rej_probs = [
+            _sigmoid(bias + sum(w * x for w, x in zip(weights, norm.apply(seen_vector(ex.plain, ex.views)))))
+            for ex in rejected
+        ]
+        best = (-1.0, QUALITY_THRESHOLD)
+        for cand in (0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50):
+            false_reject = sum(1 for p in app_probs if p < cand) / len(app_probs)
+            if false_reject > 0.05:
+                continue
+            tp = sum(1 for p in rej_probs if p < cand)
+            fp = sum(1 for p in app_probs if p < cand)
+            fn = len(rej_probs) - tp
+            denom = 2 * tp + fp + fn
+            f1 = (2 * tp / denom) if denom else 0.0
+            score = (f1, -abs(cand - QUALITY_THRESHOLD))
+            if score > best:
+                best = score
+                chosen = cand
+        return chosen if best[0] >= 0.0 else QUALITY_THRESHOLD
 
     @classmethod
     def fit(cls, approved: list[Example], rejected: list[Example], strength: float = 0.02, steps: int = 250, rate: float = 0.4) -> Optional["QualityGate"]:
@@ -330,7 +369,8 @@ class QualityGate:
         pos_weights = [1.5 if ex.decided else 0.5 for ex in approved]
         sample_weights = pos_weights + [1.0] * len(rejected)
         weights, bias = fit_binary(rows, labels, sample_weights, strength, steps, rate)
-        return cls(norm, weights, bias, QUALITY_THRESHOLD)
+        threshold = cls.calibrate_threshold(norm, weights, bias, approved, rejected)
+        return cls(norm, weights, bias, threshold)
 
     def probability(self, plain: dict[str, Any], views: dict[str, dict[str, Any]]) -> float:
         row = self.norm.apply(seen_vector(plain, views))
@@ -541,6 +581,7 @@ class StackedModel:
         raw = seen_vector(features, views) + self.layer.both(features, views or {})
         model = self.slots
         row, scores = model.raw_scores(raw)
+        g_contrib: dict[int, float] = {}
         if self.gbdt is not None and self.gbdt_weight > 0.0:
             g_scores = self.gbdt.raw_scores(row)
             w = self.gbdt_weight
@@ -561,7 +602,16 @@ class StackedModel:
         outside = model.normaliser.outside(raw)
         quality_ok = self.quality is None or self.quality.accepts(features, views or {})
         slot = model.classes[best] if model.classes[best] in SLOTS and not outside and quality_ok else None
-        reasons = sorted(((model.paths[j], model.weights[best][j] * row[j]) for j in range(len(model.paths))), key=lambda pair: -abs(pair[1]))[:5]
+        if self.gbdt is not None and self.gbdt_weight > 0.0:
+            g_contrib = self.gbdt.contributions(row, best)
+            gw = self.gbdt_weight
+            top_indices = sorted(
+                range(len(model.paths)),
+                key=lambda j: -abs((1.0 - gw) * (model.weights[best][j] * row[j]) + gw * g_contrib.get(j, 0.0)),
+            )[:5]
+            reasons = [(model.paths[j], model.weights[best][j] * row[j]) for j in top_indices]
+        else:
+            reasons = sorted(((model.paths[j], model.weights[best][j] * row[j]) for j in range(len(model.paths))), key=lambda pair: -abs(pair[1]))[:5]
         return Prediction(slot, probabilities[best], margin, dict(zip(model.classes, probabilities)), outside, reasons, levels_of(model.paths, row, reasons))
 
     def dump(self) -> dict[str, Any]:
@@ -570,6 +620,11 @@ class StackedModel:
             "names": list(SKILLS), "weights": layer.weights, "bias": layer.bias,
             "centre": layer.norm.centre, "spread": layer.norm.spread, "low": layer.norm.low, "high": layer.norm.high,
         }
+        if layer.dt_norm is not None:
+            skills_body.update({
+                "dt_centre": layer.dt_norm.centre, "dt_spread": layer.dt_norm.spread,
+                "dt_low": layer.dt_norm.low, "dt_high": layer.dt_norm.high,
+            })
         out: dict[str, Any] = {"kind": "stacked", "version": self.version, "features": FEATURE_VERSION,
                                "slots": self.slots.dump(), "skills": skills_body}
         if self.quality is not None:
@@ -589,8 +644,14 @@ class StackedModel:
         if body.get("features") != FEATURE_VERSION or tuple(skills.get("names") or ()) != SKILLS or tuple(slots.get("paths") or ()) != SEEN + SKILL_PATHS:
             raise ValueError("model was built for other features")
         width = len(PATHS) + len(SKILLS)
+        dt_norm = None
+        if all(key in skills for key in ("dt_centre", "dt_spread", "dt_low", "dt_high")):
+            dt_norm = checked_normaliser({
+                "centre": skills["dt_centre"], "spread": skills["dt_spread"],
+                "low": skills["dt_low"], "high": skills["dt_high"],
+            }, len(PATHS))
         layer = SkillLayer(checked_normaliser(skills, len(PATHS)), _matrix(skills["weights"], len(SKILLS), width, "skill weights"),
-                           _numbers(skills["bias"], len(SKILLS), "skill bias"))
+                           _numbers(skills["bias"], len(SKILLS), "skill bias"), dt_norm=dt_norm)
         model = SlotModel.load({"version": body.get("version", VERSION), **slots, "features": FEATURE_VERSION}, allowed=(SEEN + SKILL_PATHS,))
         quality = QualityGate.load(body["quality"]) if body.get("quality") is not None else None
         gbdt = MulticlassGBDT.load(body["gbdt"], len(model.paths), model.classes) if body.get("gbdt") is not None else None
@@ -722,6 +783,11 @@ def trusted(report: Optional[dict[str, Any]]) -> frozenset[str]:
 
 def decide(model, example: Example) -> Prediction:
     base_ar, hr_cs = example.gates()
+    if example.stars is not None:
+        try:
+            return model.predict(example.plain, base_ar, hr_cs, example.views, stars=example.stars)
+        except TypeError:
+            pass
     return model.predict(example.plain, base_ar, hr_cs, example.views)
 
 def _auc(scores: list[float], positive: list[bool]) -> Optional[float]:
@@ -788,10 +854,10 @@ async def corpus_examples(factory) -> list[Example]:
             label = corpus.learned(label) if label is not None else None
             if label not in PARTS:
                 continue
-            plain, views = await importer.seen_of(session, row.revision_hash)
+            plain, views, plain_stars = await importer.seen_with_stars(session, row.revision_hash)
             if plain:
                 found.append(Example(plain, views, label, int(row.beatmapset_id or row.beatmap_id), row.year, row.corpus_version == corpus.OWN_VERSION,
-                                     verified=verified))
+                                     verified=verified, stars=plain_stars))
     return found
 
 async def decision_examples(factory) -> list[Example]:
@@ -809,19 +875,20 @@ async def decision_examples(factory) -> list[Example]:
         found = []
         for assignment, revision in rows:
             if assignment.state == catalog.REJECTED:
-                plain, views = await importer.seen_of(session, revision.hash)
+                plain, views, plain_stars = await importer.seen_with_stars(session, revision.hash)
                 if plain:
                     found.append(Example(plain, views, OTHER, int(revision.beatmapset_id or assignment.beatmap_id), 0, False,
-                                         None, True, True))
+                                         None, True, True, stars=plain_stars))
                 continue
             if assignment.slot not in PARTS:
                 continue
-            plain, views = await importer.seen_of(session, revision.hash)
+            plain, views, plain_stars = await importer.seen_with_stars(session, revision.hash)
             if plain:
                 sec = catalog.secondary_of(assignment)
                 found.append(Example(plain, views, assignment.slot, int(revision.beatmapset_id or assignment.beatmap_id), 0, False,
                                      sec if sec in PARTS else None, True, True, assignment.tier,
-                                     tuple(reason for reason in assignment.reasons or () if reason in REASON_SKILLS)))
+                                     tuple(reason for reason in assignment.reasons or () if reason in REASON_SKILLS),
+                                     stars=plain_stars))
     return found
 
 async def feedback_examples(factory) -> list[Example]:
@@ -875,11 +942,11 @@ async def feedback_examples(factory) -> list[Example]:
             voices = opinion["voices"]
             if voices < FEEDBACK_MIN_VOTES or opinion["played"] < FEEDBACK_MIN_VOTES or (opinion["negatives"] / voices) > FEEDBACK_MAX_BAD:
                 continue
-            plain, views = await importer.seen_of(session, revision.hash)
+            plain, views, plain_stars = await importer.seen_with_stars(session, revision.hash)
             if plain:
                 sec = catalog.secondary_of(assignment)
                 found.append(Example(plain, views, assignment.slot, int(revision.beatmapset_id or bid), 0, False,
-                                     sec if sec in PARTS else None, False, False, None, (), feedback_verified=True))
+                                     sec if sec in PARTS else None, False, False, None, (), feedback_verified=True, stars=plain_stars))
     return found
 
 async def examples(factory) -> list[Example]:

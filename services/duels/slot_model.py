@@ -56,6 +56,9 @@ PATHS = (
     "patterns.bpm", "patterns.quarter_bpm_p90", "patterns.jump_spacing_p90",
     "patterns.stream_spacing_median", "patterns.stream_spacing_p90",
     "patterns.alt_share", "patterns.burst_share", "patterns.long_stream_share",
+    "patterns.alt_bpm_median", "patterns.alt_bpm_p90", "patterns.alt_chain_p90",
+    "patterns.alt_long_share", "patterns.alt_spacing_median", "patterns.alt_angle_median",
+    "patterns.alt_slider_ratio",
     "variety.style_spread", "variety.balance",
 )
 
@@ -476,8 +479,12 @@ def report(truth: list[str], guessed: list[Optional[str]]) -> dict[str, Any]:
     every = [name for name in names if per_slot[name]["support"]]
     confusion = {t: {g or "NONE": sum(1 for a, b in zip(truth, guessed) if a == t and (b or "NONE") == (g or "NONE"))
                      for g in names + ["NONE"]} for t in names}
+    confusion_top = {
+        t: dict(sorted(((pred, cnt) for pred, cnt in row.items() if pred != t and cnt > 0), key=lambda kv: (-kv[1], kv[0]))[:4])
+        for t, row in confusion.items() if per_slot[t]["support"] and any(cnt > 0 for pred, cnt in row.items() if pred != t)
+    }
     return {"per_slot": per_slot, "macro_f1": macro, "macro_f1_all": sum(per_slot[name]["f1"] for name in every) / len(every) if every else 0.0,
-            "confusion": confusion, "count": len(truth)}
+            "confusion": confusion, "confusion_top": confusion_top, "count": len(truth)}
 
 def grouped_split(keys: list[tuple[int, int]], test_years: set[int]) -> tuple[list[int], list[int]]:
     held_sets = {set_id for set_id, year in keys if year in test_years}

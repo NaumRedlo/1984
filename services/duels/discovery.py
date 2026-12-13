@@ -128,11 +128,9 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
     rng = random.Random(seed)
     ranges = []
     for slot, target in missing.items():
-        factor = importer.DT_STARS if slot.startswith("DT") else 1.0
-        band = (round(max(0, target - generator.WIDE_CORRIDOR) / factor, 2),
-                round((target + generator.WIDE_CORRIDOR) / factor, 2))
-        if band not in ranges:
-            ranges.append(band)
+        low, high = importer.search_range(max(0.0, target - generator.WIDE_CORRIDOR), target + generator.WIDE_CORRIDOR, slot)
+        band = (round(low, 2), round(high, 2))
+        ranges.append((band, slot))
     rng.shuffle(ranges)
 
     async def search():
@@ -140,11 +138,14 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
         inspected = 0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10, sock_read=5)) as session:
             fetch = mirrors.aiohttp_fetch(session)
-            for (least, most), text in [(band, query) for band in ranges for query in (rng.choice(tags.QUERIES), "")]:
+            for (least, most), slot, text in [(band, slot, query) for band, slot in ranges for query in (rng.choice(tags.QUERIES), "")]:
                 response = await mirrors.search(fetch, "ranked", 0 if text else rng.randrange(4) * 50, 50, least, most, text=text)
                 entries = list(response[1]) if response else []
-                rng.shuffle(entries)
-                for entry in entries:
+                preferred = [e for e in entries if importer.fits_slot(e, slot)]
+                other = [e for e in entries if not importer.fits_slot(e, slot)]
+                rng.shuffle(preferred)
+                rng.shuffle(other)
+                for entry in preferred + other:
                     if entry["beatmap_id"] in tried or not importer.suitable(entry):
                         continue
                     tried.add(entry["beatmap_id"])

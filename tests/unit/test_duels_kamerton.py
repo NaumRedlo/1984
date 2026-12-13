@@ -310,3 +310,25 @@ def test_nm3_offset_changes_order_after_reload_and_defaults_to_zero():
     for bad in (True, -0.5, 2.0, float("nan")):
         with pytest.raises(ValueError):
             kamerton.checked({**body, "nm3_offset": bad})
+
+
+def test_gbdt_learns_splits_on_rare_classes_and_reports_feature_contributions():
+    from services.duels.gbdt import MulticlassGBDT
+
+    classes = ("NM1", "NM2", "HD2")
+    rows, targets = [], []
+    for i in range(30):
+        rows.append([float(i % 5), 0.0, 0.0, 9.2])
+        targets.append([1.0, 0.0, 0.0])
+    for i in range(30):
+        rows.append([0.0, float(i % 5), 0.0, 9.2])
+        targets.append([0.0, 1.0, 0.0])
+    for i in range(12):
+        rows.append([0.0, 0.0, 5.0 + float(i % 3), 7.5])
+        targets.append([0.0, 0.0, 1.0])
+    gbdt = MulticlassGBDT.fit(rows, targets, classes, rounds=8)
+    assert gbdt is not None
+    hd2_trees = [round_trees[2] for round_trees in gbdt.trees]
+    assert any(isinstance(tree, list) for tree in hd2_trees), "rare class HD2 must grow splits instead of only constant leaves"
+    contrib = gbdt.contributions([0.0, 0.0, 6.0, 7.5], 2)
+    assert contrib and all(isinstance(k, int) and isinstance(v, float) for k, v in contrib.items())

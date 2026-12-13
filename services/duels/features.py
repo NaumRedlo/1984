@@ -4,7 +4,7 @@ from typing import Any
 
 from services.duels.osu_file import Beatmap, HitObject
 
-FEATURE_VERSION = "features-v4"
+FEATURE_VERSION = "features-v5"
 WINDOWS = (2.0, 10.0, 30.0)
 STREAM_SPREAD = 0.12
 STREAM_LEAST = 3
@@ -85,6 +85,56 @@ def streams(times: list[float]) -> list[int]:
     if len(current) >= STREAM_LEAST:
         chains.append(len(current))
     return chains
+
+def _stream_chains(circles: list[float], reds: list[Any], rate: float) -> list[int]:
+    """Identify chains whose cadence matches 1/4 streams rather than 1/2 jumps or alternates."""
+    chains: list[int] = []
+    current: list[float] = circles[:1]
+    red_at = 0
+
+    def is_stream_gap(mid_ms: float, time_ms: float) -> bool:
+        nonlocal red_at
+        if reds:
+            while red_at + 1 < len(reds) and reds[red_at + 1].time <= time_ms + 1:
+                red_at += 1
+            beat_ms = reds[red_at].beat_length / rate
+            return mid_ms <= 0.36 * beat_ms
+        return mid_ms <= 115.0 / rate
+
+    def commit(group: list[float]) -> None:
+        if len(group) < STREAM_LEAST:
+            return
+        gaps = [b - a for a, b in zip(group, group[1:])]
+        if gaps and is_stream_gap(median(gaps), group[0] * rate):
+            chains.append(len(group))
+
+    for moment in circles[1:]:
+        trial = current + [moment]
+        gaps = [b - a for a, b in zip(trial, trial[1:])]
+        middle = median(gaps)
+        if middle > 0 and all(abs(gap - middle) <= STREAM_SPREAD * middle for gap in gaps):
+            current = trial
+            continue
+        commit(current)
+        current = [current[-1], moment]
+    commit(current)
+    return chains
+
+
+def _half_chains(is_half: list[bool]) -> list[int]:
+    chains: list[int] = []
+    run = 0
+    for flag in is_half:
+        if flag:
+            run += 1
+        else:
+            if run >= 2:
+                chains.append(run + 1)
+            run = 0
+    if run >= 2:
+        chains.append(run + 1)
+    return chains
+
 
 def _snap(gap: float, beat: float) -> str:
     if beat <= 0 or gap > 2 * beat + SNAP_SLACK_MS:
@@ -301,13 +351,23 @@ def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
     bpms = [60000.0 / b for b in eff_beats if b > 0]
     jump_spacings, stream_spacings, quarter_bpms = [], [], []
     is_half: list[bool] = []
-    for gap, sp, beat_ms in zip(gaps, spacing, eff_beats):
+    alt_bpms, alt_spacings, alt_angles = [], [], []
+    alt_sliders = 0
+    for idx, (gap, sp, beat_ms) in enumerate(zip(gaps, spacing, eff_beats)):
         if beat_ms <= 0:
             is_half.append(False)
             continue
         if 0.36 * beat_ms < gap <= 1.10 * beat_ms:
             jump_spacings.append(sp)
-            is_half.append(0.38 * beat_ms <= gap <= 0.62 * beat_ms)
+            half = 0.38 * beat_ms <= gap <= 0.62 * beat_ms
+            is_half.append(half)
+            if half and gap > 1.0:
+                alt_bpms.append(30000.0 / gap)
+                alt_spacings.append(sp)
+                if idx >= 1 and idx - 1 < len(angles):
+                    alt_angles.append(angles[idx - 1])
+                if items[idx].kind == "slider" or items[idx + 1].kind == "slider":
+                    alt_sliders += 1
         else:
             is_half.append(False)
             if 0.12 * beat_ms <= gap <= 0.36 * beat_ms and gap > 1.0:
@@ -315,8 +375,12 @@ def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
                 quarter_bpms.append(15000.0 / gap)
     alt_pairs = sum(1 for a, b in zip(is_half, is_half[1:]) if a and b)
     alt_share = alt_pairs / max(1, len(is_half) - 1)
-    burst_share = sum(length for length in chains if length <= 8) / max(1, len(circles))
-    long_stream_share = sum(length for length in chains if length >= 12) / max(1, len(circles))
+    alt_chains = _half_chains(is_half)
+    alt_chain_p90 = _percentile([float(length) for length in alt_chains], 0.9)
+    alt_long_share = sum(length for length in alt_chains if length >= 8) / max(1, len(items))
+    true_streams = _stream_chains(circles, reds, rate)
+    burst_share = sum(length for length in true_streams if length <= 8) / max(1, len(circles))
+    long_stream_share = sum(length for length in true_streams if length >= 12) / max(1, len(circles))
     length = (seconds[-1] - seconds[0]) if len(seconds) > 1 else 0.0
     aim_load = [0.0] + [speed for speed in speeds]
     tap_load = [0.0] + [1000 / max(1.0, gap) for gap in gaps]
@@ -354,6 +418,13 @@ def analyse(beatmap: Beatmap, mods: str = "") -> dict[str, Any]:
             "alt_share": round(alt_share, 4),
             "burst_share": round(burst_share, 4),
             "long_stream_share": round(long_stream_share, 4),
+            "alt_bpm_median": round(median(alt_bpms), 2) if alt_bpms else 0.0,
+            "alt_bpm_p90": round(_percentile(alt_bpms, 0.9), 2),
+            "alt_chain_p90": round(alt_chain_p90, 2),
+            "alt_long_share": round(alt_long_share, 4),
+            "alt_spacing_median": round(median(alt_spacings), 4) if alt_spacings else 0.0,
+            "alt_angle_median": round(median(alt_angles), 4) if alt_angles else 0.0,
+            "alt_slider_ratio": round(alt_sliders / max(1, len(alt_bpms)), 4),
         },
         "variety": variety_stats,
         "aim_windows": {f"{int(size_s)}s": windows(seconds, aim_load, length, size_s) for size_s in WINDOWS},

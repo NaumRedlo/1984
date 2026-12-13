@@ -79,8 +79,10 @@ async def round_results(session, duel_id: str, people: list[DuelParticipant]) ->
                 if player is not None:
                     scores[str(player)] = {"score": int(score.score_v2), "accuracy": score.accuracy, "combo": score.max_combo}
                     stats = score.statistics or {}
-                    if isinstance(stats, dict):
+                    if isinstance(stats, dict) and stats:
                         misses = stats.get("miss", stats.get("count_miss"))
+                        if misses is None and any(key in stats for key in ("great", "ok", "meh", "count_300", "count_100", "count_50", "perfect", "good")):
+                            misses = 0
                         if isinstance(misses, int) and misses >= 0:
                             scores[str(player)]["misses"] = misses
                     if score.mods:

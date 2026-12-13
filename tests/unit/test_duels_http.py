@@ -661,3 +661,32 @@ async def test_simultaneous_searches_are_matched_without_bancho(client, factory,
     finally:
         stop.set()
         await worker
+
+
+async def test_round_results_include_zero_misses_when_hit_statistics_omit_miss_key(factory):
+    from db.models.duel import Duel, DuelAttempt, DuelParticipant, DuelRound, DuelRoundScore
+    from services.duels import series
+
+    async with factory() as session:
+        duel = Duel(id="zero-miss-duel", mode="rated", state=states.COMPLETED, rules_version="duels-v1", seed="s")
+        session.add(duel)
+        await session.flush()
+        people = [
+            DuelParticipant(duel_id=duel.id, player_id=1, osu_user_id=101, side="A"),
+            DuelParticipant(duel_id=duel.id, player_id=2, osu_user_id=102, side="B"),
+        ]
+        session.add_all(people)
+        round_ = DuelRound(duel_id=duel.id, ordinal=1, slot="NM1", state="done", winner_id=1)
+        session.add(round_)
+        await session.flush()
+        attempt = DuelAttempt(round_id=round_.id, attempt_no=1, expected_mods=[])
+        session.add(attempt)
+        await session.flush()
+        session.add_all([
+            DuelRoundScore(attempt_id=attempt.id, osu_user_id=101, score_v2=980000, mods=["NF"], statistics={"great": 800, "ok": 5}, accuracy=0.99, max_combo=805),
+            DuelRoundScore(attempt_id=attempt.id, osu_user_id=102, score_v2=850000, mods=["NF"], statistics=None, accuracy=0.97, max_combo=500),
+        ])
+        await session.commit()
+        rounds = await series.round_results(session, duel.id, people)
+    assert rounds[0]["scores"]["1"]["misses"] == 0
+    assert "misses" not in rounds[0]["scores"]["2"]

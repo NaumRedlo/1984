@@ -180,9 +180,10 @@ class MulticlassGBDT:
                 p_k = probs[:, k]
                 g_k = (p_k - Y[:, k]) * sw
                 h_k = np.maximum(1e-4, 2.0 * p_k * (1.0 - p_k) * sw)
+                class_min_child = min(eff_min_child, max(0.5, 0.12 * float(np.sum(h_k[sub_idx]))))
                 feat_sub = rng.choice(width, size=n_col, replace=False) if n_col < width else np.arange(width)
                 tree, _ = _fit_tree(binned, thresholds, g_k, h_k, sub_idx, feat_sub, 0,
-                                    max_depth, l2, eff_min_child, min_gain)
+                                    max_depth, l2, class_min_child, min_gain)
                 round_trees.append(tree)
                 scores[:, k] += learning_rate * _eval_tree_batch(tree, X)
             rounds_out.append(round_trees)
@@ -196,6 +197,24 @@ class MulticlassGBDT:
             for k, tree in enumerate(round_trees):
                 out[k] += lr * _eval_tree(tree, row)
         return out
+
+    def contributions(self, row: list[float], class_idx: int) -> dict[int, float]:
+        found: dict[int, float] = {}
+        if not 0 <= class_idx < len(self.classes):
+            return found
+        lr = self.learning_rate
+        for round_trees in self.trees:
+            node = round_trees[class_idx]
+            path: list[int] = []
+            while isinstance(node, list):
+                feat, thresh, left, right = node
+                path.append(feat)
+                node = left if row[feat] <= thresh else right
+            if path:
+                share = (lr * float(node)) / len(path)
+                for feat in path:
+                    found[feat] = found.get(feat, 0.0) + share
+        return found
 
     def dump(self) -> dict[str, Any]:
         return {

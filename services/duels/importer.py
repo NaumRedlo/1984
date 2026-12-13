@@ -32,12 +32,28 @@ YEARS = (2021, 2022, 2023, 2024, 2025)
 SEEN_AS = "NF"
 VIEWED = ("NFDT", "NFHR")
 
-async def seen_of(session, digest: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, dict[str, Any]]]:
+async def _load_seen(session, digest: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, dict[str, Any]], Optional[float]]:
     rows = (await session.scalars(select(DuelMapAnalysis).where(DuelMapAnalysis.revision_hash == digest,
                                                                 DuelMapAnalysis.mods.in_((SEEN_AS,) + VIEWED),
                                                                 DuelMapAnalysis.feature_version == FEATURE_VERSION))).all() if digest else []
     found = {row.mods: row.features for row in rows if row.features}
-    return found.get(SEEN_AS), {mods: found[mods] for mods in VIEWED if mods in found}
+    plain_stars = next((float(row.stars) for row in rows if row.mods == SEEN_AS and row.stars is not None), None)
+    return found.get(SEEN_AS), {mods: found[mods] for mods in VIEWED if mods in found}, plain_stars
+
+
+async def seen_of(session, digest: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, dict[str, Any]]]:
+    plain, views, _ = await _load_seen(session, digest)
+    return plain, views
+
+
+_DEFAULT_SEEN_OF = seen_of
+
+
+async def seen_with_stars(session, digest: Optional[str]) -> tuple[Optional[dict[str, Any]], dict[str, dict[str, Any]], Optional[float]]:
+    if seen_of is not _DEFAULT_SEEN_OF:
+        plain, views = await seen_of(session, digest)
+        return plain, views, None
+    return await _load_seen(session, digest)
 GROUP_MODS = {"NM": "NF", "FM": "NF", "TB": "NF", "HD": "NFHD", "HR": "NFHR", "DT": "NFDT"}
 
 async def known(factory, entry: dict[str, Any]) -> bool:
@@ -112,7 +128,11 @@ async def ingest(factory, fetch, osu, entry: dict[str, Any], folder: str, model=
     described = await tags.description_of(osu, entry["beatmapset_id"])
     if model is not None:
         hr_cs = apply_mods(beatmap, "HR")[0]
-        prediction = model.predict(analyses["NF"][0], beatmap.ar, hr_cs, {mods: analyses[mods][0] for mods in VIEWED if mods in analyses})
+        plain_stars = analyses["NF"][1]
+        try:
+            prediction = model.predict(analyses["NF"][0], beatmap.ar, hr_cs, {mods: analyses[mods][0] for mods in VIEWED if mods in analyses}, stars=plain_stars)
+        except TypeError:
+            prediction = model.predict(analyses["NF"][0], beatmap.ar, hr_cs, {mods: analyses[mods][0] for mods in VIEWED if mods in analyses})
     async with factory() as session:
         made, _ = await catalog.revision(session, entry["beatmap_id"], digest, beatmapset_id=entry["beatmapset_id"],
                                          ranked_status=entry.get("status"), mapper=entry.get("mapper"), source=source,
@@ -332,11 +352,13 @@ DT_MIN_LENGTH = 75
 
 
 def fits_slot(entry: dict[str, Any], slot: str) -> bool:
+    from services.duels.slot_model import hd2_ar_limit
+
     ar = entry.get("ar")
     cs = entry.get("cs")
     length = int(entry.get("length") or 0)
     if slot == "HD2":
-        return ar is None or float(ar) <= 8.5
+        return ar is None or float(ar) <= hd2_ar_limit(entry.get("stars"))
     if slot == "HR2":
         return cs is None or float(cs) * 1.3 >= 6.0
     if slot == "TB":
@@ -394,15 +416,22 @@ async def hunt(factory, fetch, osu, folder: str, model=None, mode: str = "gaps",
     async with factory() as session:
         grid = (await desk.counted(session))["grid"]
     _, slot, band, reference = (scarcest(grid, rng) if mode == "gaps" else rng.choice(_cells(grid)))
-    least, most_stars = desk.discovery_range(band)
-    if slot.startswith("DT"):
-        least, most_stars = least / DT_STARS, most_stars / DT_STARS
+    least, most_stars = search_range(*desk.discovery_range(band), slot)
     page = rng.randrange(depth)
-    found = await mirrors.search(fetch, "ranked", page * amount, amount, least, most_stars)
-    raw_entries = list(found[1]) if found else await _osu_search(osu, least, most_stars)
-    suitable_entries = [entry for entry in raw_entries if suitable(entry)]
-    preferred = [entry for entry in suitable_entries if fits_slot(entry, slot)]
-    fallback = [entry for entry in suitable_entries if not fits_slot(entry, slot)]
+    preferred: list[dict[str, Any]] = []
+    fallback: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for step in range(3):
+        found = await mirrors.search(fetch, "ranked", ((page + step) % max(1, depth)) * amount, amount, least, most_stars)
+        raw_entries = list(found[1]) if found else (await _osu_search(osu, least, most_stars) if step == 0 else [])
+        for entry in raw_entries:
+            bid = entry.get("beatmap_id")
+            if bid in seen_ids or not suitable(entry):
+                continue
+            seen_ids.add(bid)
+            (preferred if fits_slot(entry, slot) else fallback).append(entry)
+        if len(preferred) >= most or (not found and step == 0):
+            break
     rng.shuffle(preferred)
     rng.shuffle(fallback)
     entries = preferred + fallback
@@ -684,11 +713,14 @@ async def reassess(factory, model, now: Optional[datetime] = None) -> dict[str, 
         waiting = (await session.scalars(select(DuelMapAssignment).where(DuelMapAssignment.state.in_([catalog.UNASSIGNED, catalog.AUTO_ASSIGNED]),
                                                                          DuelMapAssignment.admitted.is_(True)))).all()
         for assignment in waiting:
-            plain, views = await seen_of(session, assignment.revision_hash)
+            plain, views, plain_stars = await seen_with_stars(session, assignment.revision_hash)
             if not plain or "NFHR" not in views:
                 counted["no_analysis"] = counted.get("no_analysis", 0) + 1
                 continue
-            prediction = model.predict(plain, plain["effective"]["ar"], views["NFHR"]["effective"]["cs"], views)
+            try:
+                prediction = model.predict(plain, plain["effective"]["ar"], views["NFHR"]["effective"]["cs"], views, stars=plain_stars)
+            except TypeError:
+                prediction = model.predict(plain, plain["effective"]["ar"], views["NFHR"]["effective"]["cs"], views)
             outcome = await catalog.reconsider(session, int(assignment.beatmap_id), prediction.slot, prediction.probability, prediction.margin,
                                                model.version, kamerton.refusal(prediction), now)
             if outcome is None:

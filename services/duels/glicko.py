@@ -6,6 +6,7 @@ START_RATING = 1500.0
 START_RD = 350.0
 START_SIGMA = 0.06
 TAU = 0.5
+RD_LEAST = 45.0
 RD_MOST = 350.0
 EPSILON = 0.000001
 STEPS_MOST = 1000
@@ -64,7 +65,9 @@ def _volatility(sigma: float, phi: float, v: float, delta: float, tau: float) ->
         big_b, f_b = big_c, f_c
     return math.exp(big_a / 2)
 
-def idle(player: Rating, periods: int = 1) -> Rating:
+def idle(player: Rating, periods: float = 1.0) -> Rating:
+    if periods <= 0:
+        return player
     phi = player.rd / SCALE
     grown = math.sqrt(phi * phi + periods * player.sigma * player.sigma) * SCALE
     return Rating(player.rating, min(RD_MOST, grown), player.sigma)
@@ -89,7 +92,7 @@ def update(player: Rating, games: list[Game], tau: float = TAU) -> Rating:
     phi_star = math.sqrt(phi * phi + sigma * sigma)
     phi_new = 1 / math.sqrt(1 / (phi_star * phi_star) + 1 / v)
     mu_new = mu + phi_new * phi_new * impact
-    rating, rd = SCALE * mu_new + START_RATING, min(RD_MOST, SCALE * phi_new)
+    rating, rd = SCALE * mu_new + START_RATING, max(RD_LEAST, min(RD_MOST, SCALE * phi_new))
     _finite(rating, rd, sigma)
     return Rating(rating, rd, sigma)
 

@@ -95,7 +95,7 @@ def test_the_last_note_does_not_make_a_false_peak_of_load():
     found = features.windows([0.0, 1.0, 2.0], [0.0, 1.0, 1.0], 2.0, 2.0)
     shifted = features.windows([0.0, 1.0, 1.999], [0.0, 1.0, 1.0], 1.999, 2.0)
     assert found["max"] == pytest.approx(1.0) and shifted["max"] == pytest.approx(1.0)
-    assert features.FEATURE_VERSION == "features-v4"
+    assert features.FEATURE_VERSION == "features-v5"
 
 
 def test_features_v4_separates_aim_streams_slider_tech_reading_and_variety():
@@ -313,3 +313,22 @@ def test_snaps_tell_quarter_streams_from_triplets_and_count_tempo_changes():
     head = HEAD.replace("0,250,4,2,0,60,1,0", "0,250,4,2,0,60,1,0\n4000,200,4,2,0,60,1,0\n4500,-50,4,2,0,60,0,0")
     sped = features.analyse(parse(_map(_stream(8, start=1000, gap=125) + _stream(8, start=4000, gap=100), head)))["snaps"]
     assert sped["half"] == pytest.approx(1.0) and sped["tempo_changes"] == 1.0 and sped["breaks"] > 0.0
+
+
+def test_nm3_alt_features_separate_half_beat_flow_from_quarter_streams():
+    # 1/2-beat continuous flow (gap=125ms at 240 BPM = 250ms beat_length) with mixed sliders/circles
+    alt_lines = [
+        f"{120 + (i * 28) % 240},{140 + ((i % 3) * 40)},{1000 + 125 * i},{2 if i % 4 == 0 else 1},0"
+        + (f",L|{150 + (i * 28) % 240}:160,1,40" if i % 4 == 0 else "")
+        for i in range(40)
+    ]
+    # Note: 125ms is 1/2 beat, NOT a 1/4 stream!
+    half_only_circles = [f"{100 + (i % 2) * 200},192,{1000 + 125 * i},1,0" for i in range(30)]
+    alt_feat = features.analyse(parse(_map(alt_lines)))
+    jump_half = features.analyse(parse(_map(half_only_circles)))
+    assert alt_feat["patterns"]["alt_bpm_p90"] == pytest.approx(240.0, abs=1.0)
+    assert alt_feat["patterns"]["alt_chain_p90"] >= 20.0
+    assert alt_feat["patterns"]["alt_long_share"] > 0.8
+    assert alt_feat["patterns"]["alt_slider_ratio"] > 0.2
+    assert jump_half["patterns"]["long_stream_share"] == 0.0
+    assert jump_half["patterns"]["burst_share"] == 0.0
