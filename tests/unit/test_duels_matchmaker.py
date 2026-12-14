@@ -108,7 +108,7 @@ async def test_an_unconfirmed_offer_expires_after_thirty_seconds(factory):
     async with factory() as session:
         assert (await session.get(DuelLease, 2)).kind == "queue" and await session.get(DuelLease, 1) is None
 
-async def test_a_third_rated_meeting_within_a_day_is_not_arranged(factory):
+async def test_soft_repeat_policy_blocks_cooldown_prefers_fresh_opponent_and_allows_after_wait(factory):
     for number in range(2):
         async with factory() as session:
             duel = Duel(id=f"old{number}", mode="rated", state=states.COMPLETED, rules_version="duels-v1", seed="s",
@@ -120,10 +120,34 @@ async def test_a_third_rated_meeting_within_a_day_is_not_arranged(factory):
             await session.commit()
     await _queue(factory, 1, NOW)
     await _queue(factory, 2, NOW)
-    assert await matchmaker.offer(factory, now=NOW) is None
-    assert await matchmaker.offer(factory, now=NOW + timedelta(minutes=11)) is None
+    # Blocked before 3 minutes wait when already met twice in 24h.
+    assert await matchmaker.offer(factory, now=NOW + timedelta(seconds=60)) is None
+    # With a fresh 3rd player present even after 3m wait, player 3 is strictly preferred over a 3rd repeat.
     await _queue(factory, 3, NOW)
-    assert await matchmaker.offer(factory, now=NOW) is not None
+    chosen_id = await matchmaker.offer(factory, now=NOW + timedelta(seconds=matchmaker.REPEAT_RELAX_SECONDS + 5))
+    assert chosen_id is not None
+    async with factory() as session:
+        pids = sorted((await session.scalars(select(DuelParticipant.player_id).where(DuelParticipant.duel_id == chosen_id))).all())
+        assert 3 in pids
+    # Cancel that offer, leave p3 out of queue, and re-queue 1 & 2 alone: now they CAN match after REPEAT_RELAX_SECONDS.
+    await service.cancel(factory, chosen_id, "test_clear", now=NOW + timedelta(seconds=matchmaker.REPEAT_RELAX_SECONDS + 6))
+    for p in (1, 2):
+        await service.enter_queue(factory, p, f"solo-requeue-{p}", now=NOW)
+    third_id = await matchmaker.offer(factory, now=NOW + timedelta(seconds=matchmaker.REPEAT_RELAX_SECONDS + 10))
+    assert third_id is not None
+
+    # A recent meeting (< 30m ago) stays hard-blocked even after long wait.
+    async with factory() as session:
+        recent = Duel(id="recent0", mode="rated", state=states.COMPLETED, rules_version="duels-v1", seed="s",
+                      created_at=NOW - timedelta(minutes=10))
+        session.add(recent)
+        await session.flush()
+        session.add_all([DuelParticipant(duel_id="recent0", player_id=3, osu_user_id=103, side="A"),
+                         DuelParticipant(duel_id="recent0", player_id=4, osu_user_id=104, side="B")])
+        await session.commit()
+    await service.enter_queue(factory, 3, "recent-q-3", now=NOW - timedelta(minutes=5))
+    await service.enter_queue(factory, 4, "recent-q-4", now=NOW - timedelta(minutes=5))
+    assert await matchmaker.offer(factory, now=NOW) is None
 
 
 async def test_pool_failure_allows_requeue_and_the_next_offer_uses_new_entries(factory):
@@ -319,3 +343,77 @@ async def test_uninitialized_seekers_are_soft_seeded_from_portfolio_theta(factor
     assert seekers[1].rating < 1500.0 < seekers[2].rating
     assert seekers[1].rd == seekers[2].rd == pytest.approx(280.0)
     assert matchmaker.price(seekers[1], seekers[2], 0, False) is None
+
+
+async def test_progressive_anti_dodge_cooldown_blocks_only_offender(factory):
+    from services.duels.errors import DuelError
+
+    t = NOW
+    expected = []
+    # Three dodges within an hour escalate 60s -> 180s -> 600s, while innocent opponent p1 is never penalized.
+    for idx, cd in enumerate(matchmaker.DODGE_COOLDOWNS):
+        await _queue(factory, 1, t)
+        await _queue(factory, 2, t)
+        duel_id = await matchmaker.offer(factory, now=t)
+        assert duel_id is not None
+        # Even if player 1 hasn't clicked accept yet when player 2 declines, only player 2 is penalized.
+        await service.decline(factory, duel_id, 2, f"dodge-{idx}", now=t)
+        # Innocent p1 can re-enter queue immediately with zero cooldown.
+        p1_back = await service.enter_queue(factory, 1, f"p1-requeue-{idx}", now=t + timedelta(seconds=5))
+        assert p1_back["queue"]["status"] == "waiting"
+        with pytest.raises(DuelError) as err:
+            await service.enter_queue(factory, 2, f"requeue-early-{idx}", now=t + timedelta(seconds=10))
+        assert err.value.code == "QUEUE_COOLDOWN"
+        assert 0 < err.value.snapshot["retry_after"] <= cd
+        t = t + timedelta(seconds=cd + 1)
+        res = await service.enter_queue(factory, 2, f"requeue-ok-{idx}", now=t)
+        assert res["queue"]["status"] == "waiting"
+        await service.leave_queue(factory, 1, f"leave-1-{idx}", now=t)
+        await service.leave_queue(factory, 2, f"leave-2-{idx}", now=t)
+
+
+async def test_fair_wait_window_and_global_min_cost_pairing(factory):
+    # Players enter at NOW: p1=1500, p2=1610, p3=1510, p4=1620 (all RD=60 -> narrow initial window, widened when p2 waits 180s).
+    async with factory() as session:
+        for pid, r in ((1, 1500.0), (2, 1610.0), (3, 1510.0), (4, 1620.0)):
+            session.add(DuelGlicko(player_id=pid, version=matchmaker.VERSION, rating=r, rd=60.0, sigma=0.06, calibration_count=5))
+        await session.commit()
+    await _queue(factory, 1, NOW)
+    await _queue(factory, 2, NOW - timedelta(seconds=200))
+    await _queue(factory, 3, NOW)
+    await _queue(factory, 4, NOW)
+    async with factory() as session:
+        # Anchor is p2 (oldest waiter, waited 200s -> best global matching pairs (p2=1610, p4=1620) and (p1=1500, p3=1510)!)
+        first, second = await matchmaker.pair(session, NOW, lambda _: True)
+        assert {first.player_id, second.player_id} == {2, 4}
+
+
+async def test_pool_feasible_precheck_skips_pair_with_impossible_star_range(factory):
+    from db.models.duel_catalog import DuelMapAnalysis, DuelMapAssignment, DuelMapRevision
+    from db.models.duel import DuelSkillObservation
+    from services.duels.features import FEATURE_VERSION
+    from services.duels.generator import SLOT_MODS
+    from services.duels.rules import SLOTS
+
+    # Populate catalogue ONLY around 5.3* (5 maps per slot).
+    async with factory() as session:
+        num = 0
+        for slot in SLOTS:
+            for s in (5.1, 5.2, 5.3, 5.4, 5.5):
+                num += 1
+                digest = f"{num:032x}"
+                session.add(DuelMapRevision(beatmap_id=num, beatmapset_id=num, hash=digest, status="ok", ranked_status="ranked"))
+                session.add(DuelMapAssignment(beatmap_id=num, slot=slot, state="HUMAN_APPROVED", revision_hash=digest, admitted=True))
+                session.add(DuelMapAnalysis(revision_hash=digest, mods="".join(SLOT_MODS[slot]), engine_version="t",
+                                            feature_version=FEATURE_VERSION, model_version="m", stars=s, features={}))
+        # Players 1 & 2 play 8.2* -> targets outside [4.6..6.2] -> pool_feasible must skip them!
+        for pid in (1, 2):
+            for i in range(5):
+                session.add(DuelSkillObservation(
+                    player_id=pid, source="submitted", beatmap_id=900 + i, slot="NM1", mods=["NF"],
+                    stars=8.2, quality=0.9, value=8.2, weight=1.0, verified=True, played_at=NOW - timedelta(days=i + 1),
+                ))
+        await session.commit()
+    await _queue(factory, 1, NOW)
+    await _queue(factory, 2, NOW)
+    assert await matchmaker.offer(factory, now=NOW) is None

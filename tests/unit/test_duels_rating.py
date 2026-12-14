@@ -310,6 +310,30 @@ async def test_archive_tracks_per_duel_changes_immediately_and_skips_shared_lega
         assert ("legA", 1) not in await archive.changes(session, ["legA", "legB"])
 
 
+async def test_asymmetric_early_technical_weight_and_repeat_meeting_discount(factory):
+    # Early disconnect (0:0): winner gets weight 0.50, loser gets full 1.00.
+    await _series(factory, 1, 1, 2, 1, reason="disconnect", at=NOW, wins_a=0, wins_b=0)
+    async with factory() as session:
+        c_win = await session.scalar(select(DuelRatingChange).where(DuelRatingChange.player_id == 1))
+        c_lose = await session.scalar(select(DuelRatingChange).where(DuelRatingChange.player_id == 2))
+        assert c_win.after["weight"] == pytest.approx(0.50)
+        assert c_lose.after["weight"] == pytest.approx(1.00)
+
+    # Late disconnect (2:1, >= 2 rounds played): both get full 1.00.
+    await _series(factory, 2, 1, 3, 1, reason="surrender", at=NOW + timedelta(minutes=10), wins_a=2, wins_b=1)
+    async with factory() as session:
+        c2_win = await session.scalar(select(DuelRatingChange).where(DuelRatingChange.player_id == 1).order_by(DuelRatingChange.id.desc()))
+        assert c2_win.after["weight"] == pytest.approx(1.00)
+
+    # 3rd+ rated meeting between players 2 and 3 within 24h gets 0.5x repeat scaling.
+    await _series(factory, 3, 2, 3, 2, reason="played", at=NOW + timedelta(minutes=20), wins_a=3, wins_b=1)
+    await _series(factory, 4, 2, 3, 3, reason="played", at=NOW + timedelta(minutes=30), wins_a=1, wins_b=3)
+    await _series(factory, 5, 2, 3, 2, reason="played", at=NOW + timedelta(minutes=40), wins_a=3, wins_b=1)
+    async with factory() as session:
+        c5_win = await session.scalar(select(DuelRatingChange).where(DuelRatingChange.player_id == 2).order_by(DuelRatingChange.id.desc()))
+        assert c5_win.after["weight"] == pytest.approx(0.50)
+
+
 def test_calibrated_rd_floor_and_weekly_idle_scaling():
     player = glicko.Rating(1600.0, 50.0, 0.06)
     for _ in range(30):

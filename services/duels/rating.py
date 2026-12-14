@@ -21,6 +21,9 @@ EPOCH = datetime(1970, 1, 1)
 WEEK_EPOCH = datetime(1970, 1, 5)
 WEEK_SECONDS = 7 * 24 * 3600
 IDLE_PERIOD_SECONDS = WEEK_SECONDS
+REPEAT_MEETING_WINDOW = timedelta(hours=24)
+REPEAT_MEETING_LIMIT = 2
+REPEAT_MEETING_WEIGHT = 0.50
 
 
 def moment_period(moment: datetime) -> int:
@@ -107,6 +110,23 @@ def as_rating(row: DuelGlicko, at: Union[int, datetime]) -> glicko.Rating:
     return glicko.idle(current, idle_units)
 
 
+async def _prior_meetings(session, first: int, second: int, duel_id: str, now: datetime) -> int:
+    rows = (await session.execute(
+        select(Duel.id).join(DuelParticipant, DuelParticipant.duel_id == Duel.id)
+        .where(
+            Duel.id != duel_id,
+            Duel.mode == "rated",
+            Duel.state == "COMPLETED",
+            Duel.winner_id.is_not(None),
+            Duel.created_at >= now - REPEAT_MEETING_WINDOW,
+            DuelParticipant.player_id.in_([first, second]),
+        )
+        .group_by(Duel.id)
+        .having(func.count(DuelParticipant.id) == 2)
+    )).all()
+    return len(rows)
+
+
 async def record(session, duel: Duel, people: list[DuelParticipant], reason: str, now: datetime, version: str = VERSION) -> int:
     if duel.mode != "rated" or duel.winner_id is None or len(people) != 2:
         return 0
@@ -126,16 +146,23 @@ async def record(session, duel: Duel, people: list[DuelParticipant], reason: str
     start: dict[int, glicko.Rating] = {}
     for pid in player_ids:
         start[pid] = await seed_for_player(session, pid, now) if is_uninitialized(rows[pid]) else as_rating(rows[pid], now)
-    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), reason)
+    prior = await _prior_meetings(session, player_ids[0], player_ids[1], duel.id, now)
+    repeat_scale = REPEAT_MEETING_WEIGHT if prior >= REPEAT_MEETING_LIMIT else 1.0
     payload_rows = []
-    outcomes: list[tuple[int, int, float]] = []
+    outcomes: list[tuple[int, int, float, float]] = []
     for pid in player_ids:
         other = next(p for p in player_ids if p != pid)
         score = 1.0 if duel.winner_id == pid else 0.0
-        outcomes.append((pid, other, score))
+        weight = glicko.series_weight(
+            int(duel.wins_a or 0),
+            int(duel.wins_b or 0),
+            reason,
+            is_winner=(pid == duel.winner_id),
+        ) * repeat_scale
+        outcomes.append((pid, other, score, weight))
         payload_rows.append([duel.id, pid, other, score, weight])
     digest = hashlib.sha256(json.dumps(payload_rows, separators=(",", ":")).encode()).hexdigest()
-    for pid, other, score in outcomes:
+    for pid, other, score, weight in outcomes:
         after = glicko.update(start[pid], [glicko.Game(start[other], score, weight)])
         held = rows[pid]
         session.add(DuelRatingResult(
@@ -193,7 +220,17 @@ async def process(factory, period: int, now: Optional[datetime] = None, version:
                     if result.player_id != player:
                         continue
                     duel = duels.get(result.duel_id)
-                    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), result.reason) if duel is not None else 1.0
+                    if duel is not None:
+                        prior = await _prior_meetings(session, result.player_id, result.opponent_id, duel.id, now)
+                        repeat_scale = REPEAT_MEETING_WEIGHT if prior >= REPEAT_MEETING_LIMIT else 1.0
+                        weight = glicko.series_weight(
+                            int(duel.wins_a or 0),
+                            int(duel.wins_b or 0),
+                            result.reason,
+                            is_winner=(player == duel.winner_id),
+                        ) * repeat_scale
+                    else:
+                        weight = 1.0
                     games.append(glicko.Game(start[result.opponent_id], result.result, weight))
                 after = glicko.update(start[player], games)
                 held = rows[player]
@@ -261,7 +298,14 @@ async def projection(session, duel: Duel, viewer_id: Optional[int], version: str
             return await seed_for_player(session, player_id, now)
         return as_rating(row, now)
 
-    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), duel.outcome_reason or "played")
+    prior = await _prior_meetings(session, viewer_id, other, duel.id, now)
+    repeat_scale = REPEAT_MEETING_WEIGHT if prior >= REPEAT_MEETING_LIMIT else 1.0
+    weight = glicko.series_weight(
+        int(duel.wins_a or 0),
+        int(duel.wins_b or 0),
+        duel.outcome_reason or "played",
+        is_winner=(viewer_id == duel.winner_id),
+    ) * repeat_scale
     before = await held(viewer_id)
     after = glicko.update(before, [glicko.Game(await held(other), 1.0 if duel.winner_id == viewer_id else 0.0, weight)])
     return {"before": round(before.rating), "after": round(after.rating)}

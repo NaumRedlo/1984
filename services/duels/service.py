@@ -338,6 +338,10 @@ async def enter_queue(factory, actor_id: int, operation_id: str, mode: str = "ra
             if held is not None and held.state in states.TERMINAL:
                 await step.session.delete(lease)
                 await step.session.flush()
+        from services.duels import matchmaker
+        cooldown = await matchmaker.dodge_cooldown(step.session, actor_id, step.now)
+        if cooldown is not None:
+            raise DuelError("QUEUE_COOLDOWN", {"retry_after": cooldown})
         await step.occupy([actor_id], "queue")
         for previous in (await step.session.scalars(select(DuelQueueEntry).where(
             DuelQueueEntry.player_id == actor_id, DuelQueueEntry.status.in_(["waiting", "offered"])))).all():

@@ -19,6 +19,9 @@ SEED_RD = 280.0
 MARGIN_SWEEP_WEIGHT = 1.20
 MARGIN_STANDARD_WEIGHT = 1.00
 MARGIN_CLOSE_WEIGHT = 0.75
+EARLY_TECH_WINNER_WEIGHT = 0.50
+EARLY_TECH_LOSER_WEIGHT = 1.00
+EARLY_TECH_ROUNDS = 2
 
 class RatingFailure(ArithmeticError):
     pass
@@ -42,7 +45,7 @@ def seed_from_theta(theta: Optional[float], u: float = 1.2) -> Rating:
     seeded = max(SEED_RATING_MIN, min(SEED_RATING_MAX, START_RATING + (float(theta) - SEED_THETA_CENTER) * SEED_PER_STAR * conf))
     return Rating(seeded, SEED_RD, START_SIGMA)
 
-def series_weight(wins_a: int, wins_b: int, reason: str = "played") -> float:
+def series_weight(wins_a: int, wins_b: int, reason: str = "played", *, is_winner: Optional[bool] = None) -> float:
     if reason == "played" and max(wins_a, wins_b) >= 3 and 0 <= min(wins_a, wins_b) < max(wins_a, wins_b):
         diff = abs(wins_a - wins_b)
         if diff >= 3:
@@ -50,6 +53,8 @@ def series_weight(wins_a: int, wins_b: int, reason: str = "played") -> float:
         if diff == 2:
             return MARGIN_STANDARD_WEIGHT
         return MARGIN_CLOSE_WEIGHT
+    if reason != "played" and is_winner is True and (max(0, wins_a) + max(0, wins_b)) < EARLY_TECH_ROUNDS:
+        return EARLY_TECH_WINNER_WEIGHT
     return MARGIN_STANDARD_WEIGHT
 
 def _finite(*values: float) -> None:
