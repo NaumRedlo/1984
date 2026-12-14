@@ -117,7 +117,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     emit = report or (lambda **_: None)
     emit(phase="gathering")
     examples = await kamerton.examples(factory)
-    if len({example.slot for example in examples if example.slot in kamerton.PARTS}) < 2:
+    if len({example.slot for example in examples if example.slot in kamerton.SLOTS}) < 2:
         return None
     printed = kamerton.fingerprint(examples)
     async with factory() as session:
@@ -126,14 +126,17 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     if last is not None and (last.report or {}).get("fingerprint") == printed:
         return None
     judged, baseline, years = [], [], {}
-    folds = [(str(year), [example for example in examples if not example.own and not example.decided and not example.feedback_verified and example.year == year])
-             for year in sorted({example.year for example in examples if not example.own and not example.decided and not example.feedback_verified})]
-    folds.append(("queue", [example for example in examples if example.decided and example.slot != kamerton.OTHER and held_out(example.set_id)]))
+    raw_folds = [
+        (str(year), [example for example in examples if not example.own and not example.decided and not example.feedback_verified and example.year == year])
+        for year in sorted({example.year for example in examples if not example.own and not example.decided and not example.feedback_verified})
+    ]
+    raw_folds.append(("queue", [example for example in examples if example.decided and example.slot != kamerton.OTHER and held_out(example.set_id)]))
     checks = []
-    for name, held in folds:
-        sets = {example.set_id for example in held}
+    for name, group in raw_folds:
+        held = [example for example in group if example.slot in kamerton.SLOTS]
+        sets = {example.set_id for example in group}
         rest = [example for example in examples if example.set_id not in sets]
-        if held and len({example.slot for example in rest if example.slot in kamerton.PARTS}) >= 2:
+        if held and len({example.slot for example in rest if example.slot in kamerton.SLOTS}) >= 2:
             checks.append((name, held, rest))
     unit = (kamerton.STACK_FOLDS + 2) * steps
     total = (len(checks) + 1) * unit + len(checks) + 1

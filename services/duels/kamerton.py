@@ -475,11 +475,14 @@ class StackedModel:
             for at, example in enumerate(known):
                 if example.set_id in held:
                     outside[at] = layer.both(example.plain, example.views)
-        rows = [seen_vector(example.plain, example.views) + outside[at] for at, example in enumerate(known)]
-        labels = [example.slot for example in known]
-        also = [example.secondary for example in known]
-        shares = [example.share for example in known]
-        sample_weights = [example.weight() for example in known]
+        work_indices = [at for at, example in enumerate(known) if example.slot in SLOTS]
+        work_ex = [known[at] for at in work_indices]
+        work_sets = sorted({example.set_id for example in work_ex})
+        rows = [seen_vector(known[at].plain, known[at].views) + outside[at] for at in work_indices]
+        labels = [example.slot for example in work_ex]
+        also = [example.secondary if example.secondary in SLOTS else None for example in work_ex]
+        shares = [example.share for example in work_ex]
+        sample_weights = [example.weight() for example in work_ex]
         slots = SlotModel.fit(rows, labels, strength, steps, rate, paths=SEEN + SKILL_PATHS,
                               also=also, share=shares, progress=reporter(STACK_FOLDS),
                               sample_weights=sample_weights, class_balance=CLASS_BALANCE)
@@ -490,12 +493,12 @@ class StackedModel:
         cal_rounds = max(10, min(32, steps // 12))
         full_rounds = max(14, min(45, steps // 9))
         has_oof_gbdt = True
-        if len(sets) >= STACK_FOLDS and len(known) >= 12:
+        if len(work_sets) >= STACK_FOLDS and len(work_ex) >= 12:
             cal_steps = steps if np is not None else max(40, steps // 2)
             for fold in range(STACK_FOLDS):
-                held = {set_id for at, set_id in enumerate(sets) if at % STACK_FOLDS == fold}
-                tr_idx = [at for at, ex in enumerate(known) if ex.set_id not in held]
-                va_idx = [at for at, ex in enumerate(known) if ex.set_id in held]
+                held = {set_id for at, set_id in enumerate(work_sets) if at % STACK_FOLDS == fold}
+                tr_idx = [at for at, ex in enumerate(work_ex) if ex.set_id not in held]
+                va_idx = [at for at, ex in enumerate(work_ex) if ex.set_id in held]
                 if not tr_idx or not va_idx or len({labels[i] for i in tr_idx}) < 2:
                     continue
                 tr_labels = [labels[i] for i in tr_idx]
@@ -519,8 +522,8 @@ class StackedModel:
                         continue
                     row_std, scores = fold_model.raw_scores(rows[i])
                     g_scores = fold_gbdt.raw_scores(row_std) if fold_gbdt is not None else None
-                    base_ar, hr_cs = known[i].gates()
-                    ar_limit = hd2_ar_limit(known[i].stars)
+                    base_ar, hr_cs = work_ex[i].gates()
+                    ar_limit = hd2_ar_limit(work_ex[i].stars)
                     aligned_lin, aligned_gbdt = [], []
                     for c in slots.classes:
                         if (c == "HD2" and base_ar > ar_limit) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
@@ -537,7 +540,7 @@ class StackedModel:
                     oof_targets.append(full_targets[i])
                     oof_weights.append(sample_weights[i])
                     oof_truths.append(labels[i])
-                    oof_sets.append(known[i].set_id)
+                    oof_sets.append(work_ex[i].set_id)
 
         gbdt_weight = 0.0
         slot_temperatures: dict[str, float] = {}
@@ -956,7 +959,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256(b"kamerton-gbdt-v2;")
+    made = hashlib.sha256(b"kamerton-working-slots-v3;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)

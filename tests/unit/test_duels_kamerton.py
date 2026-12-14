@@ -102,14 +102,24 @@ def test_a_stacked_model_survives_saving_and_explains_with_its_skills():
 
 def test_a_secondary_slot_is_a_second_right_answer_for_the_slot_layer_and_changes_the_fingerprint():
     from dataclasses import replace
+    from services.duels.rules import SLOTS
 
     plain = _examples(30)
-    both = [replace(example, secondary="HR1") if example.slot == "NM1" else example for example in plain]
-    alone, taught = kamerton.StackedModel.fit(plain, steps=120), kamerton.StackedModel.fit(both, steps=120)
-    assert "HR1" not in alone.slots.classes and "HR1" in taught.slots.classes
+    both = [replace(example, secondary="NM4") if example.slot == "NM1" else example for example in plain]
+    reserve = [
+        kamerton.Example(_map("aim", _Noise(20 + i)), {"NFDT": _map("aim", _Noise(20 + i)), "NFHR": _map("aim", _Noise(20 + i))},
+                         "HR1", 5000 + i, 2024)
+        for i in range(6)
+    ]
+    alone = kamerton.StackedModel.fit(plain, steps=120)
+    taught = kamerton.StackedModel.fit(both + reserve, steps=120)
+    assert set(alone.slots.classes) == set(SLOTS)
+    assert set(taught.slots.classes) == set(SLOTS), "reserve slots stay in SkillLayer and never crowd the 9 active duel slots"
+    assert "HR1" not in taught.slots.classes
     aim = _map("aim", _Noise(5))
+    base_nm4 = kamerton.decide(alone, kamerton.Example(aim, {"NFDT": aim, "NFHR": aim}, "", 0, 0)).probabilities["NM4"]
     odds = kamerton.decide(taught, kamerton.Example(aim, {"NFDT": aim, "NFHR": aim}, "", 0, 0)).probabilities
-    assert odds["HR1"] > 0.1, "the shared aim skill under HR is now a target of its own"
+    assert odds["NM4"] > base_nm4, "secondary active slot softens the slot-layer target towards NM4"
     assert kamerton.fingerprint(plain) != kamerton.fingerprint(both), "a new secondary slot is new data to learn from"
 
 

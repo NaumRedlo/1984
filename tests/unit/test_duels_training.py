@@ -52,18 +52,20 @@ async def test_an_excluded_map_leaves_training_its_report_and_the_change_check_t
 
 
 async def test_a_new_secondary_slot_is_new_data_for_training(factory):
+    from services.duels.rules import SLOTS
+
     await _labelled(factory, 20)
     assert (await training.train(factory, steps=20))[0] == "kamerton-1" and await training.unchanged(factory)
     async with factory() as session:
         for row in (await session.scalars(select(DuelMapAssignment).where(DuelMapAssignment.slot == "NM1"))).all():
-            row.secondary_slots = ["HR1"]
+            row.secondary_slots = ["NM4"]
         await session.commit()
     assert not await training.unchanged(factory)
     version, report = await training.train(factory, steps=20)
     assert version == "kamerton-2" and report["secondary"] == 10
     async with factory() as session:
         body = (await session.get(DuelModelVersion, version)).body
-    assert "HR1" in body["slots"]["classes"], "the slot layer learns the secondary slot as an answer of its own"
+    assert body["slots"]["classes"] == list(SLOTS), "the slot layer predicts only the 9 active duel slots"
 
 
 async def test_a_model_that_loads_but_cannot_predict_is_not_published(factory):
