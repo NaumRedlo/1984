@@ -418,3 +418,6 @@ def test_per_slot_temperature_never_sharpens_below_base_temp():
 
     temps = calibrate_slot_temperatures(logits, truths, classes, base_temp=1.0)
     assert all(t >= 1.0 for t in temps.values())
+
+    temps_low_base = calibrate_slot_temperatures(logits, truths, classes, base_temp=0.78)
+    assert all(t >= 1.0 for t in temps_low_base.values())
