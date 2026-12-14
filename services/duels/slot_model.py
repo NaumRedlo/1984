@@ -299,8 +299,8 @@ def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str
         if slot in SLOTS:
             by_slot.setdefault(slot, []).append((row, truth))
     found: dict[str, float] = {}
-    low_t = max(0.75, round(base_temp * 0.88, 2))
-    high_t = min(1.30, round(base_temp * 1.35, 2))
+    low_t = round(base_temp, 2)
+    high_t = min(1.30, max(low_t, round(base_temp * 1.35, 2)))
     steps = max(1, int(round((high_t - low_t) / 0.02)))
     grid = [round(low_t + 0.02 * i, 2) for i in range(steps + 1)]
     for slot, items in by_slot.items():

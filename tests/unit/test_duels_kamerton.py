@@ -400,3 +400,21 @@ def test_gate_valid_and_hr2_upper_cs_ceiling():
     extreme = kamerton.Example(_map("aim", _Noise(9)), {"NFDT": _map("aim", _Noise(9)), "NFHR": hr_extreme}, "", 0, 0)
     pred = kamerton.decide(model, extreme)
     assert pred.probabilities.get("HR2", 0.0) == 0.0
+
+
+def test_per_slot_temperature_never_sharpens_below_base_temp():
+    from services.duels.slot_model import calibrate_slot_temperatures
+
+    classes = ("NM1", "HD2", "NM2")
+    logits, truths = [], []
+    # Clean maps with moderate margin (gap ~2.2) pass at temp=0.88 but also easily pass at base_temp=1.0;
+    # the calibrator must not artificially lower temperature below base_temp=1.0.
+    for _ in range(18):
+        logits.append([0.0, 2.5, 0.0])
+        truths.append("HD2")
+    for _ in range(12):
+        logits.append([2.5, 0.0, 0.0])
+        truths.append("NM1")
+
+    temps = calibrate_slot_temperatures(logits, truths, classes, base_temp=1.0)
+    assert all(t >= 1.0 for t in temps.values())

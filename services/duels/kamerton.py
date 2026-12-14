@@ -968,7 +968,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256(b"kamerton-norm-gate-v5;")
+    made = hashlib.sha256(b"kamerton-no-sharpen-v6;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)
