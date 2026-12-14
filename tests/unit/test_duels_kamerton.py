@@ -332,3 +332,33 @@ def test_gbdt_learns_splits_on_rare_classes_and_reports_feature_contributions():
     assert any(isinstance(tree, list) for tree in hd2_trees), "rare class HD2 must grow splits instead of only constant leaves"
     contrib = gbdt.contributions([0.0, 0.0, 6.0, 7.5], 2)
     assert contrib and all(isinstance(k, int) and isinstance(v, float) for k, v in contrib.items())
+
+
+def test_vectorized_gbdt_handles_constant_columns_nonlinear_xor_and_roundtrip():
+    from services.duels.gbdt import MulticlassGBDT
+
+    classes = ("NM1", "NM3", "NM4")
+    rows, targets = [], []
+    # Nonlinear XOR-like separation on features 1 and 2, plus a constant dead column (0).
+    for i in range(60):
+        a = 1.0 if (i % 4 in (0, 1)) else -1.0
+        b = 1.0 if (i % 2 == 0) else -1.0
+        jitter = 0.05 * (i % 5)
+        if a * b > 0:
+            rows.append([7.0, a + jitter, b - jitter, 0.0, 0.5])
+            targets.append([1.0, 0.0, 0.0])
+        elif i % 3 == 0:
+            rows.append([7.0, a + jitter, b + jitter, 2.0, 1.5])
+            targets.append([0.0, 0.0, 1.0])
+        else:
+            rows.append([7.0, a - jitter, b + jitter, -2.0, -1.5])
+            targets.append([0.0, 1.0, 0.0])
+
+    gbdt = MulticlassGBDT.fit(rows, targets, classes, rounds=18)
+    assert gbdt is not None
+    loaded = MulticlassGBDT.load(gbdt.dump(), 5, classes)
+    for r, tgt in zip(rows, targets):
+        s1 = gbdt.raw_scores(r)
+        s2 = loaded.raw_scores(r)
+        assert s1 == pytest.approx(s2)
+        assert max(range(3), key=s1.__getitem__) == tgt.index(1.0)

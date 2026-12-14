@@ -42,10 +42,11 @@ def _check_tree(node: Any, width: int, depth: int = 0) -> TreeNode:
     raise ValueError("gbdt tree node does not fit the model")
 
 
-def _build_bins(X: "np.ndarray") -> tuple["np.ndarray", list["np.ndarray"]]:
+def _build_bins(X: "np.ndarray") -> tuple["np.ndarray", list["np.ndarray"], "np.ndarray"]:
     n_samples, n_features = X.shape
-    binned = np.zeros((n_samples, n_features), dtype=np.int16)
+    binned = np.zeros((n_samples, n_features), dtype=np.int32)
     thresholds: list["np.ndarray"] = []
+    n_cuts = np.zeros(n_features, dtype=np.int32)
     quantiles = np.linspace(1.0 / (NUM_BINS + 1), NUM_BINS / (NUM_BINS + 1), NUM_BINS)
     for j in range(n_features):
         col = X[:, j]
@@ -58,67 +59,64 @@ def _build_bins(X: "np.ndarray") -> tuple["np.ndarray", list["np.ndarray"]]:
         else:
             cuts = np.unique(np.quantile(col, quantiles))
         thresholds.append(cuts.astype(np.float64))
-        binned[:, j] = np.searchsorted(cuts, col, side="right").astype(np.int16)
-    return binned, thresholds
+        n_cuts[j] = len(cuts)
+        binned[:, j] = np.searchsorted(cuts, col, side="right").astype(np.int32)
+    return binned, thresholds, n_cuts
 
 
-def _fit_tree(binned: "np.ndarray", thresholds: list["np.ndarray"],
+def _fit_tree(binned: "np.ndarray", thresholds: list["np.ndarray"], n_cuts: "np.ndarray",
+              bin_grid: "np.ndarray", max_bins: int,
               g: "np.ndarray", h: "np.ndarray", indices: "np.ndarray",
               feat_subset: "np.ndarray", depth: int,
-              max_depth: int, l2: float, min_child: float, min_gain: float) -> tuple[TreeNode, "np.ndarray"]:
-    G = float(np.sum(g[indices]))
-    H = float(np.sum(h[indices]))
-    leaf_val = max(-2.5, min(2.5, -G / (H + l2)))
-    if depth >= max_depth or len(indices) < 6 or H < 2.0 * min_child:
-        return round(leaf_val, 5), np.full(len(indices), leaf_val, dtype=np.float64)
-
-    parent_score = (G * G) / (H + l2)
-    best_gain = min_gain
-    best_feat = -1
-    best_bin = -1
-
+              max_depth: int, l2: float, min_child: float, min_gain: float) -> TreeNode:
     g_sub = g[indices]
     h_sub = h[indices]
-    for feat in feat_subset:
-        cuts = thresholds[feat]
-        n_cuts = len(cuts)
-        if n_cuts == 0:
-            continue
-        b_col = binned[indices, feat]
-        n_bins = n_cuts + 1
-        g_hist = np.bincount(b_col, weights=g_sub, minlength=n_bins)
-        h_hist = np.bincount(b_col, weights=h_sub, minlength=n_bins)
-        g_left = np.cumsum(g_hist[:-1])
-        h_left = np.cumsum(h_hist[:-1])
-        g_right = G - g_left
-        h_right = H - h_left
-        valid = (h_left >= min_child) & (h_right >= min_child)
-        if not np.any(valid):
-            continue
-        gains = (g_left * g_left) / (h_left + l2) + (g_right * g_right) / (h_right + l2) - parent_score
-        gains = np.where(valid, gains, -1.0)
-        cand = int(np.argmax(gains))
-        if gains[cand] > best_gain:
-            best_gain = float(gains[cand])
-            best_feat = int(feat)
-            best_bin = cand
+    G = float(np.sum(g_sub))
+    H = float(np.sum(h_sub))
+    leaf_val = max(-2.5, min(2.5, -G / (H + l2)))
+    if depth >= max_depth or len(indices) < 6 or H < 2.0 * min_child:
+        return round(leaf_val, 5)
 
-    if best_feat < 0:
-        return round(leaf_val, 5), np.full(len(indices), leaf_val, dtype=np.float64)
+    active_feats = feat_subset[n_cuts[feat_subset] > 0]
+    k_feats = len(active_feats)
+    if k_feats == 0:
+        return round(leaf_val, 5)
 
-    mask = binned[indices, best_feat] <= best_bin
+    parent_score = (G * G) / (H + l2)
+    sub_bins = binned[indices][:, active_feats]
+    offsets = (np.arange(k_feats, dtype=np.int32) * max_bins)[None, :]
+    flat = (sub_bins + offsets).ravel()
+    total_slots = k_feats * max_bins
+    g_rep = np.repeat(g_sub, k_feats)
+    h_rep = np.repeat(h_sub, k_feats)
+    g_hist = np.bincount(flat, weights=g_rep, minlength=total_slots).reshape(k_feats, max_bins)
+    h_hist = np.bincount(flat, weights=h_rep, minlength=total_slots).reshape(k_feats, max_bins)
+    g_left = np.cumsum(g_hist[:, :-1], axis=1)
+    h_left = np.cumsum(h_hist[:, :-1], axis=1)
+    g_right = G - g_left
+    h_right = H - h_left
+    valid = (bin_grid < n_cuts[active_feats][:, None]) & (h_left >= min_child) & (h_right >= min_child)
+    if not np.any(valid):
+        return round(leaf_val, 5)
+
+    gains = (g_left * g_left) / (h_left + l2) + (g_right * g_right) / (h_right + l2) - parent_score
+    gains = np.where(valid, gains, -1.0)
+    best_flat = int(np.argmax(gains))
+    best_f_pos, best_bin = divmod(best_flat, max_bins - 1)
+    if float(gains[best_f_pos, best_bin]) <= min_gain:
+        return round(leaf_val, 5)
+
+    best_feat = int(active_feats[best_f_pos])
+    mask = sub_bins[:, best_f_pos] <= best_bin
     left_idx = indices[mask]
     right_idx = indices[~mask]
     if len(left_idx) == 0 or len(right_idx) == 0:
-        return round(leaf_val, 5), np.full(len(indices), leaf_val, dtype=np.float64)
+        return round(leaf_val, 5)
 
-    left_node, left_pred = _fit_tree(binned, thresholds, g, h, left_idx, feat_subset, depth + 1, max_depth, l2, min_child, min_gain)
-    right_node, right_pred = _fit_tree(binned, thresholds, g, h, right_idx, feat_subset, depth + 1, max_depth, l2, min_child, min_gain)
-    preds = np.empty(len(indices), dtype=np.float64)
-    preds[mask] = left_pred
-    preds[~mask] = right_pred
+    left_node = _fit_tree(binned, thresholds, n_cuts, bin_grid, max_bins, g, h, left_idx, feat_subset, depth + 1, max_depth, l2, min_child, min_gain)
+    right_node = _fit_tree(binned, thresholds, n_cuts, bin_grid, max_bins, g, h, right_idx, feat_subset, depth + 1, max_depth, l2, min_child, min_gain)
     thresh = round(float(thresholds[best_feat][best_bin]), 5)
-    return [best_feat, thresh, left_node, right_node], preds
+    return [best_feat, thresh, left_node, right_node]
 
 
 def _eval_tree_batch(node: TreeNode, X: "np.ndarray") -> "np.ndarray":
@@ -161,7 +159,9 @@ class MulticlassGBDT:
         base = np.log(priors)
         base = base - float(np.mean(base))
 
-        binned, thresholds = _build_bins(X)
+        binned, thresholds, n_cuts = _build_bins(X)
+        max_bins = NUM_BINS + 1
+        bin_grid = np.arange(NUM_BINS, dtype=np.int32)[None, :]
         scores = np.tile(base, (n_samples, 1))
         rng = np.random.default_rng(seed + width * 17 + n_classes * 7)
         all_idx = np.arange(n_samples, dtype=np.int32)
@@ -182,8 +182,8 @@ class MulticlassGBDT:
                 h_k = np.maximum(1e-4, 2.0 * p_k * (1.0 - p_k) * sw)
                 class_min_child = min(eff_min_child, max(0.5, 0.12 * float(np.sum(h_k[sub_idx]))))
                 feat_sub = rng.choice(width, size=n_col, replace=False) if n_col < width else np.arange(width)
-                tree, _ = _fit_tree(binned, thresholds, g_k, h_k, sub_idx, feat_sub, 0,
-                                    max_depth, l2, class_min_child, min_gain)
+                tree = _fit_tree(binned, thresholds, n_cuts, bin_grid, max_bins, g_k, h_k, sub_idx, feat_sub, 0,
+                                 max_depth, l2, class_min_child, min_gain)
                 round_trees.append(tree)
                 scores[:, k] += learning_rate * _eval_tree_batch(tree, X)
             rounds_out.append(round_trees)

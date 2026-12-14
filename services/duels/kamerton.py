@@ -487,8 +487,8 @@ class StackedModel:
         oof_lin, oof_gbdt, oof_targets, oof_weights, oof_truths = [], [], [], [], []
         oof_sets = []
         nm3_offset = 0.0
-        cal_rounds = max(12, min(45, steps // 8))
-        full_rounds = max(16, min(55, steps // 6))
+        cal_rounds = max(10, min(32, steps // 12))
+        full_rounds = max(14, min(45, steps // 9))
         has_oof_gbdt = True
         if len(sets) >= STACK_FOLDS and len(known) >= 12:
             cal_steps = steps if np is not None else max(40, steps // 2)
