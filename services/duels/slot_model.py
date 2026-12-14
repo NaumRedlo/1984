@@ -287,7 +287,7 @@ def calibrate_temperature(logits_list: list[list[float]], targets: list[list[flo
 
 def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str],
                                 classes: tuple[str, ...], base_temp: float,
-                                target_precision: float = 0.92) -> dict[str, float]:
+                                target_precision: float = 0.945) -> dict[str, float]:
     if len(logits_list) < 30 or not truths:
         return {}
     by_slot: dict[str, list[tuple[list[float], str]]] = {}
@@ -297,8 +297,8 @@ def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str
         if slot in SLOTS:
             by_slot.setdefault(slot, []).append((row, truth))
     found: dict[str, float] = {}
-    low_t = max(0.75, round(base_temp * 0.88, 2))
-    high_t = min(1.30, round(base_temp * 1.35, 2))
+    low_t = max(0.92, round(base_temp * 0.96, 2))
+    high_t = min(1.85, max(1.50, round(base_temp * 1.75, 2)))
     steps = max(1, int(round((high_t - low_t) / 0.02)))
     grid = [round(low_t + 0.02 * i, 2) for i in range(steps + 1)]
     for slot, items in by_slot.items():
@@ -321,20 +321,28 @@ def calibrate_slot_temperatures(logits_list: list[list[float]], truths: list[str
         for temp in grid:
             count, right = eval_t(temp)
             if count >= 8 and right / count >= target_precision:
-                passing.append((count, right / count, -abs(temp - base_temp), temp))
+                passing.append((count, right / count, temp))
         if not passing:
             for temp in grid:
                 count, right = eval_t(temp)
                 if count >= 5 and right / count >= target_precision:
-                    passing.append((count, right / count, -abs(temp - base_temp), temp))
+                    passing.append((count, right / count, temp))
         if passing:
-            chosen = round(max(passing)[3], 4)
+            chosen = round(max(passing)[2], 4)
             if abs(chosen - base_temp) >= 0.015:
                 found[slot] = chosen
         else:
             base_count, base_right = eval_t(base_temp)
             if base_count >= 5 and base_right / base_count < target_precision - 0.03:
-                found[slot] = round(min(1.30, base_temp + 0.14), 4)
+                best_prec = []
+                for temp in grid:
+                    count, right = eval_t(temp)
+                    if count >= 5:
+                        best_prec.append((right / count, count, temp))
+                if best_prec:
+                    found[slot] = round(max(best_prec)[2], 4)
+                else:
+                    found[slot] = round(min(1.85, max(1.25, base_temp + 0.30)), 4)
     return found
 
 
