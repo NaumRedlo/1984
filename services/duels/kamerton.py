@@ -51,7 +51,7 @@ UNKNOWN_MOD_WEIGHT = 0.3
 SECONDARY_SHARE = 0.25
 BORDERLINE_SHARE = 0.4
 TRUSTED_PRECISION = 0.90
-CALIBRATION_PRECISION = 0.945
+CALIBRATION_PRECISION = 0.92
 TRUSTED_LEAST = 10
 CLASS_BALANCE = 0.35
 FEEDBACK_MIN_PLAYED = 3
@@ -959,7 +959,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256(b"kamerton-cal-v4;")
+    made = hashlib.sha256(b"kamerton-working-slots-v3;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)

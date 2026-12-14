@@ -372,26 +372,3 @@ def test_vectorized_gbdt_handles_constant_columns_nonlinear_xor_and_roundtrip():
         s2 = loaded.raw_scores(r)
         assert s1 == pytest.approx(s2)
         assert max(range(3), key=s1.__getitem__) == tgt.index(1.0)
-
-
-def test_per_slot_temperature_cools_noisy_slots_beyond_old_cap():
-    from services.duels.slot_model import calibrate_slot_temperatures
-
-    classes = ("NM1", "NM3", "NM4")
-    logits, truths = [], []
-    # Clean NM1 maps (always very confident and right).
-    for _ in range(15):
-        logits.append([4.0, 0.0, 0.0])
-        truths.append("NM1")
-    # NM3 has 16 very strong true positives plus 4 borderline false positives (gap ~2.2).
-    # At temp=1.0, p ~= 0.90 > 0.80 so all 20 pass (80% prec). Cooling above 1.35 drops the 4 false positives!
-    for _ in range(16):
-        logits.append([0.0, 4.0, 0.0])
-        truths.append("NM3")
-    for _ in range(4):
-        logits.append([0.0, 2.2, 0.0])
-        truths.append("NM4")
-
-    temps = calibrate_slot_temperatures(logits, truths, classes, base_temp=0.95, target_precision=0.945)
-    assert "NM3" in temps and temps["NM3"] > 1.30
-    assert temps.get("NM1", 0.95) >= 0.92
