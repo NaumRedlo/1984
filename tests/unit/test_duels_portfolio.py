@@ -83,4 +83,54 @@ async def test_submitted_scores_with_the_slot_mods_become_observations(session):
     assert await portfolio.from_attempts(session, 1) == 1
     seen = await portfolio.observations_of(session, 1)
     assert len(seen) == 1 and seen[0].slot == "HD2"
+    assert seen[0].source == "submitted"
     assert seen[0].value == pytest.approx(portfolio.reach(5.5, 0.65 * 0.98 + 0.25 + 0.10))
+
+
+def test_duel_observations_outweigh_submitted_and_submitted_shifts_down():
+    submitted = [Observation(i, "NM1", 6.2, 6.2, 1.0, NOW - timedelta(days=i), source="submitted") for i in range(1, 5)]
+    est_sub = portfolio.estimate(submitted, NOW)
+    assert est_sub.theta == pytest.approx(6.2 + portfolio.SUBMITTED_SHIFT)
+
+    duels = [Observation(10 + i, "NM1", 5.4, 5.4, 1.0, NOW - timedelta(days=i), source="duel") for i in range(1, 4)]
+    combined = portfolio.estimate(submitted + duels, NOW)
+    assert combined.theta == pytest.approx(5.4)
+
+
+def test_slot_profile_shrinks_single_outlier_toward_general_level():
+    base_plays = [_seen(i, 5.5, slot="NM2") for i in range(1, 6)] + [_seen(10 + i, 5.5, slot="DT1") for i in range(1, 6)]
+    outlier = [_seen(99, 7.0, slot="NM1")]
+    skills, marks = portfolio.profile(base_plays + outlier, NOW)
+    assert marks["NM1"] == "measured"
+    assert skills["NM1"].theta < 6.0
+
+
+def test_difficulty_feedback_shifts_profile_and_respects_caps():
+    assert portfolio.difficulty_shift([], NOW) == 0.0
+    one_hard = portfolio.difficulty_shift([("d1", "hard", NOW)], NOW)
+    assert -0.35 <= one_hard <= -0.20
+    # Multiple slots in the same duel count as one duel vote.
+    same_duel = portfolio.difficulty_shift([("d1", "hard", NOW), ("d1", "hard", NOW), ("d1", "hard", NOW)], NOW)
+    assert same_duel == pytest.approx(one_hard)
+    many_hard = portfolio.difficulty_shift([(f"d{i}", "hard", NOW) for i in range(10)], NOW)
+    assert portfolio.FEEDBACK_MIN <= many_hard < one_hard
+    cooled = portfolio.difficulty_shift([("d1", "hard", NOW - timedelta(days=1)), ("d2", "fine", NOW)], NOW)
+    assert one_hard < cooled < 0.0
+    easy = portfolio.difficulty_shift([("d1", "easy", NOW)], NOW)
+    assert 0.15 <= easy <= portfolio.FEEDBACK_MAX
+
+    skills_plain, _ = portfolio.profile([_seen(i, 6.0) for i in range(1, 6)], NOW)
+    skills_shifted, _ = portfolio.profile([_seen(i, 6.0) for i in range(1, 6)], NOW, shift=one_hard)
+    assert skills_shifted["NM1"].theta == pytest.approx(skills_plain["NM1"].theta + one_hard)
+
+
+async def test_difficulty_shift_of_reads_recent_player_votes(session):
+    from db.models.duel import Duel, DuelFeedback
+
+    session.add(Duel(id="duel-1", mode="rated", state="COMPLETED", rules_version="duels-v1", seed="s"))
+    await session.flush()
+    session.add(DuelFeedback(duel_id="duel-1", player_id=1, slot="NM1", beatmap_id=7, played=True,
+                             difficulty_label="hard", created_at=NOW, updated_at=NOW))
+    await session.commit()
+    shift = await portfolio.difficulty_shift_of(session, 1, NOW)
+    assert -0.35 <= shift <= -0.20

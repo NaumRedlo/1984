@@ -95,9 +95,10 @@ async def _seekers(session, now: datetime, present: Callable[[int], bool]) -> li
     for entry in entries:
         held = ratings.get(entry.player_id)
         seen = await portfolio.observations_of(session, entry.player_id)
+        shift = await portfolio.difficulty_shift_of(session, entry.player_id, now)
         est = portfolio.estimate(seen, now) if seen else None
-        theta = est.theta if est is not None else None
-        skills, _ = portfolio.profile(seen, now)
+        theta = est.theta + shift if est is not None else None
+        skills, _ = portfolio.profile(seen, now, shift=shift)
         if held is None or is_uninitialized(held):
             current = glicko.seed_from_theta(est.theta, est.u) if est is not None else glicko.Rating()
         else:

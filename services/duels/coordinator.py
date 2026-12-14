@@ -33,9 +33,11 @@ async def measured_profiles(factory, people: list[DuelParticipant]) -> tuple[dic
     found = []
     async with factory() as session:
         async with session.begin():
+            now = utcnow()
             for person in sorted(people, key=lambda p: p.side or ""):
                 await portfolio.from_attempts(session, person.player_id)
-                skills, _ = portfolio.profile(await portfolio.observations_of(session, person.player_id), utcnow())
+                shift = await portfolio.difficulty_shift_of(session, person.player_id, now)
+                skills, _ = portfolio.profile(await portfolio.observations_of(session, person.player_id), now, shift=shift)
                 found.append(skills)
     return found[0], found[1]
 

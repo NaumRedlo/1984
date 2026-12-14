@@ -160,8 +160,10 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
         from services.duels import portfolio, rating
         from utils.timeutils import utcnow
 
+        now = utcnow()
         async with factory_of()() as session:
             seen = await portfolio.observations_of(session, player)
+            shift = await portfolio.difficulty_shift_of(session, player, now)
             from sqlalchemy import func, select
 
             from db.models.duel import Duel, DuelParticipant
@@ -170,7 +172,7 @@ def routes(guard, who, factory_of: Callable[[], Any], osu_of: Callable[[], Any] 
                     .where(DuelParticipant.player_id == player, Duel.state == states.COMPLETED, Duel.winner_id.is_not(None)).subquery())
             won = await session.scalar(select(func.count()).select_from(mine).where(mine.c.winner_id == player)) or 0
             lost = await session.scalar(select(func.count()).select_from(mine).where(mine.c.winner_id != player)) or 0
-        skills, marks = portfolio.profile(seen, utcnow())
+        skills, marks = portfolio.profile(seen, now, shift=shift)
         return {"player": player, "rating": await rating.standing(factory_of(), player), "portfolio": portfolio.view(skills, marks),
                 "observations": len(seen), "won": int(won), "lost": int(lost)}
 

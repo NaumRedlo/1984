@@ -1,15 +1,15 @@
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Optional
 
 from sqlalchemy import select
 
-from db.models.duel import DuelSkillObservation
+from db.models.duel import DuelFeedback, DuelSkillObservation
 from services.duels.generator import Skill
 from services.duels.rules import SLOTS, STARS_LEAST
 
-PROFILE_VERSION = "portfolio-v1"
+PROFILE_VERSION = "portfolio-v2"
 PRIOR = Skill(STARS_LEAST + 0.5, 1.5)
 UNKNOWN_U = 1.2
 FEW_MAPS = 3
@@ -19,6 +19,17 @@ HALF_LIFE_DAYS = 90
 MAP_SHARE_MOST = 0.10
 CAPPED_FROM = 10
 PERCENTILE = 0.60
+SUBMITTED_WEIGHT = 0.5
+SUBMITTED_SHIFT = -0.25
+DUEL_WEIGHT = 2.0
+SLOT_SHRINK = 3.0
+FEEDBACK_STEP = {"easy": 0.20, "fine": 0.0, "hard": -0.25}
+FEEDBACK_HALF_LIFE_DAYS = 14.0
+FEEDBACK_WINDOW_DAYS = 60
+FEEDBACK_GAIN = 1.6
+FEEDBACK_PRIOR = 0.5
+FEEDBACK_MIN = -0.45
+FEEDBACK_MAX = 0.35
 
 @dataclass(frozen=True)
 class Observation:
@@ -28,6 +39,7 @@ class Observation:
     value: float
     weight: float
     played_at: datetime
+    source: str = "duel"
 
 def quality(accuracy: float, combo: int, most_combo: int, misses: int, objects: int) -> Optional[float]:
     if most_combo <= 0 or objects <= 0 or not 0 <= accuracy <= 1:
@@ -53,6 +65,13 @@ def _percentile(pairs: list[tuple[float, float]], share: float) -> float:
             return value
     return ordered[-1][0]
 
+def _source_adjust(item: Observation) -> tuple[float, float]:
+    if item.source == "submitted":
+        return item.value + SUBMITTED_SHIFT, item.weight * SUBMITTED_WEIGHT
+    if item.source == "duel":
+        return item.value, item.weight * DUEL_WEIGHT
+    return item.value, item.weight
+
 def _thinned(observations: list[Observation], now: datetime) -> list[tuple[float, float, int]]:
     per_day: dict[tuple[int, str], Observation] = {}
     for item in sorted(observations, key=lambda o: o.played_at):
@@ -64,7 +83,10 @@ def _thinned(observations: list[Observation], now: datetime) -> list[tuple[float
         for item in sorted(kept, key=lambda o: o.played_at):
             latest[item.beatmap_id] = item
         kept = list(latest.values())
-    weighted = [(item.value, age_weight(item.weight, item.played_at, now), item.beatmap_id) for item in kept]
+    weighted = []
+    for item in kept:
+        value, source_weight = _source_adjust(item)
+        weighted.append((value, age_weight(source_weight, item.played_at, now), item.beatmap_id))
     if len(maps) >= CAPPED_FROM:
         total = sum(weight for _, weight, _ in weighted)
         per_map: dict[int, float] = {}
@@ -88,15 +110,61 @@ def estimate(observations: Iterable[Observation], now: datetime) -> Skill:
         spread = max(spread, FEW_MAPS_U)
     return Skill(theta, spread)
 
-def profile(observations: list[Observation], now: datetime) -> tuple[dict[str, Skill], dict[str, str]]:
-    general = estimate(observations, now) if observations else PRIOR
+def difficulty_shift(votes: Iterable[tuple[str, str, datetime]], now: datetime) -> float:
+    by_duel: dict[str, tuple[list[float], datetime]] = {}
+    for duel_id, label, updated_at in votes:
+        step = FEEDBACK_STEP.get(label)
+        if step is None or updated_at is None:
+            continue
+        if duel_id in by_duel:
+            steps, latest = by_duel[duel_id]
+            steps.append(step)
+            if updated_at > latest:
+                latest = updated_at
+            by_duel[duel_id] = (steps, latest)
+        else:
+            by_duel[duel_id] = ([step], updated_at)
+    if not by_duel:
+        return 0.0
+    total_weight = 0.0
+    weighted_sum = 0.0
+    for steps, latest in by_duel.values():
+        days = max(0.0, (now - latest).total_seconds() / 86400)
+        decay = 2 ** (-days / FEEDBACK_HALF_LIFE_DAYS)
+        mean_step = sum(steps) / len(steps)
+        weighted_sum += mean_step * decay
+        total_weight += decay
+    if total_weight <= 0.0:
+        return 0.0
+    raw = (weighted_sum / (total_weight + FEEDBACK_PRIOR)) * FEEDBACK_GAIN
+    return max(FEEDBACK_MIN, min(FEEDBACK_MAX, raw))
+
+async def difficulty_shift_of(session, player_id: int, now: datetime) -> float:
+    since = now - timedelta(days=FEEDBACK_WINDOW_DAYS)
+    rows = (await session.execute(
+        select(DuelFeedback.duel_id, DuelFeedback.difficulty_label, DuelFeedback.updated_at)
+        .where(
+            DuelFeedback.player_id == player_id,
+            DuelFeedback.difficulty_label.is_not(None),
+            DuelFeedback.updated_at >= since,
+        )
+    )).all()
+    return difficulty_shift(((str(duel_id), str(label), updated_at) for duel_id, label, updated_at in rows), now)
+
+def profile(observations: list[Observation], now: datetime, shift: float = 0.0) -> tuple[dict[str, Skill], dict[str, str]]:
+    base_general = estimate(observations, now) if observations else PRIOR
+    general = Skill(base_general.theta + shift, base_general.u)
     skills, marks = {}, {}
     for slot in SLOTS:
         if slot == "TB":
             continue
         own = [item for item in observations if item.slot == slot]
         if own:
-            skills[slot] = estimate(own, now)
+            measured = estimate(own, now)
+            maps_count = len({item.beatmap_id for item in own})
+            share = maps_count / (maps_count + SLOT_SHRINK)
+            theta = share * (measured.theta + shift) + (1.0 - share) * general.theta
+            skills[slot] = Skill(theta, measured.u)
             marks[slot] = "measured"
         else:
             skills[slot] = Skill(general.theta, max(UNKNOWN_U, general.u))
@@ -106,7 +174,7 @@ def profile(observations: list[Observation], now: datetime) -> tuple[dict[str, S
 async def observations_of(session, player_id: int) -> list[Observation]:
     rows = (await session.scalars(select(DuelSkillObservation).where(DuelSkillObservation.player_id == player_id,
                                                                      DuelSkillObservation.verified.is_(True)))).all()
-    return [Observation(int(row.beatmap_id), row.slot, row.stars, row.value, row.weight, row.played_at) for row in rows]
+    return [Observation(int(row.beatmap_id), row.slot, row.stars, row.value, row.weight, row.played_at, source=row.source) for row in rows]
 
 async def keep(session, player_id: int, source: str, beatmap_id: int, slot: str, mods: list[str], stars: float, score_quality: float,
                played_at: datetime, duel_id: Optional[str] = None, attempt_id: Optional[int] = None,

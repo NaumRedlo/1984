@@ -141,18 +141,23 @@ def _catalogue(per_slot: int = 6, around: float = 5.0, step: float = 0.1, level:
     found = []
     number = 0
     for slot in SLOTS:
+        center = around + generator.slot_offset(slot, around)
         for index in range(per_slot):
             number += 1
             found.append(Candidate(beatmap_id=number, beatmapset_id=number, mapper=f"mapper{number}", slot=slot,
-                                   stars=around - step * per_slot / 2 + step * index, level=level, confidence=0.9,
+                                   stars=center - step * per_slot / 2 + step * index, level=level, confidence=0.9,
                                    revision=f"{number:032x}"))
     return found
 
 def test_targets_lean_toward_the_weaker_player_and_drop_for_uncertainty():
     aims = generator.targets(_profile(5.0), _profile(6.0))
-    assert aims["NM1"] == pytest.approx(5.3) and aims["TB"] == pytest.approx(5.3)
+    assert aims["NM1"] == pytest.approx(5.3)
+    assert aims["TB"] == pytest.approx(5.55)
+    assert aims["HR2"] == pytest.approx(5.05) and aims["NM4"] == pytest.approx(5.05)
     unsure = generator.targets(_profile(5.0, u=1.2), _profile(6.0))
     assert unsure["NM1"] == pytest.approx(5.05)
+    assert unsure["TB"] == pytest.approx(5.3)
+    assert unsure["HR2"] == pytest.approx(5.05)
 
 def test_reach_and_familiarity_follow_the_formulas():
     assert generator.reach(Skill(5.0, 0.2), 5.0) == pytest.approx(0.5)
@@ -237,6 +242,62 @@ def test_a_thousand_pools_never_break_the_hard_rules():
         assert pool.status == "ready"
         assert [choice.candidate.slot for choice in pool.entries] == list(SLOTS)
         assert len({choice.candidate.beatmap_id for choice in pool.entries}) == 9
+        by_slot = {choice.candidate.slot: choice.candidate.stars for choice in pool.entries}
+        assert by_slot["TB"] > max(stars for slot, stars in by_slot.items() if slot != "TB")
+
+
+def test_sr_ladder_places_tb_above_core_and_hr2_nm4_below_core():
+    skewed = _profile(6.0)
+    skewed["NM1"] = Skill(7.1, 0.4)
+    aims = generator.targets(skewed, _profile(6.0))
+    for slot in generator.CORE_SLOTS:
+        assert aims[slot] == pytest.approx(6.0)
+    assert aims["TB"] == pytest.approx(6.25)
+    assert aims["HR2"] == pytest.approx(5.65) and aims["NM4"] == pytest.approx(5.65)
+
+    maps = _catalogue(per_slot=12, around=6.0, step=0.05)
+    pool = generator.generate(maps, skewed, _profile(6.0), "ladder-seed")
+    assert pool.status == "ready"
+    by_slot = {choice.candidate.slot: choice.candidate.stars for choice in pool.entries}
+    core_stars = [by_slot[slot] for slot in generator.CORE_SLOTS]
+    assert max(core_stars) - min(core_stars) <= 0.35
+    assert by_slot["TB"] > max(stars for slot, stars in by_slot.items() if slot != "TB")
+    assert 0.15 <= by_slot["TB"] - max(core_stars) <= 0.45
+    for low_slot in generator.LOW_SLOTS:
+        assert by_slot[low_slot] < min(core_stars)
+        assert 0.20 <= sum(core_stars) / len(core_stars) - by_slot[low_slot] <= 0.55
+
+
+def test_low_slots_compress_shift_near_catalogue_floor():
+    aims_low = generator.targets(_profile(5.2), _profile(5.2))
+    assert aims_low["NM1"] == pytest.approx(5.2)
+    assert aims_low["HR2"] == pytest.approx(5.05) and aims_low["NM4"] == pytest.approx(5.05)
+    assert aims_low["TB"] == pytest.approx(5.45)
+
+    aims_floor = generator.targets(_profile(5.0), _profile(5.0))
+    assert aims_floor["HR2"] == pytest.approx(5.0) and aims_floor["NM4"] == pytest.approx(5.0)
+    assert aims_floor["TB"] == pytest.approx(5.25)
+
+
+def test_tb_is_never_lower_than_nm1_even_with_overlapping_candidates():
+    maps = []
+    number = 0
+    for slot in SLOTS:
+        stars_list = [5.85, 5.95, 6.05, 6.15, 6.25, 6.35] if slot == "NM1" else (
+            [6.00, 6.10, 6.20, 6.25, 6.30, 6.40] if slot == "TB" else
+            [5.55, 5.60, 5.65, 5.70, 5.75, 5.80] if slot in generator.LOW_SLOTS else
+            [5.85, 5.90, 5.95, 6.00, 6.05, 6.10]
+        )
+        for stars in stars_list:
+            number += 1
+            maps.append(Candidate(beatmap_id=number, beatmapset_id=number, mapper=f"m{number}", slot=slot,
+                                  stars=stars, level="confident", confidence=0.9, revision=f"{number:032x}"))
+    for seed_idx in range(25):
+        pool = generator.generate(maps, _profile(6.0), _profile(6.0), f"overlap-{seed_idx}")
+        assert pool.status == "ready"
+        by_slot = {choice.candidate.slot: choice.candidate.stars for choice in pool.entries}
+        assert by_slot["TB"] > by_slot["NM1"]
+        assert by_slot["TB"] > max(stars for slot, stars in by_slot.items() if slot != "TB")
 
 
 async def test_a_person_gives_a_map_a_secondary_slot_and_an_older_app_keeps_it(session):
