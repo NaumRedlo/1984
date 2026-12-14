@@ -18,6 +18,7 @@ Z_LIMIT = 5.0
 OUTSIDE_SHARE = 0.20
 HD2_MOST_AR = 8.5
 HR2_LEAST_CS = 6.0
+HR2_MOST_CS = 8.2
 
 
 def hd2_ar_limit(stars: Optional[float] = None) -> float:
@@ -103,8 +104,9 @@ class Normaliser:
                 centre.append(0.0), spread.append(1.0), low.append(0.0), high.append(0.0)
                 continue
             q1, q3 = _quantile(values, 0.25), _quantile(values, 0.75)
+            p05, p95 = _quantile(values, 0.05), _quantile(values, 0.95)
             centre.append(median(values))
-            spread.append((q3 - q1) or 1.0)
+            spread.append(max(q3 - q1, (p95 - p05) / 3.0) or 1.0)
             low.append(_quantile(values, 0.01))
             high.append(_quantile(values, 0.99))
         return cls(centre, spread, low, high)
@@ -425,7 +427,7 @@ class SlotModel:
         temp = self.temperature if self.temperature > 0 else 1.0
         ar_limit = hd2_ar_limit(stars)
         allowed = [name != "HD2" or base_ar <= ar_limit for name in classes]
-        allowed = [ok and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for ok, name in zip(allowed, classes)]
+        allowed = [ok and (name != "HR2" or HR2_LEAST_CS <= hr_cs <= HR2_MOST_CS) for ok, name in zip(allowed, classes)]
         kept = [score / temp if ok else -math.inf for score, ok in zip(scores, allowed)]
         probabilities = _softmax(kept)
         ranked = sorted(range(len(classes)), key=lambda k: -probabilities[k])

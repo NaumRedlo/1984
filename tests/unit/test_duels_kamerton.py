@@ -372,3 +372,31 @@ def test_vectorized_gbdt_handles_constant_columns_nonlinear_xor_and_roundtrip():
         s2 = loaded.raw_scores(r)
         assert s1 == pytest.approx(s2)
         assert max(range(3), key=s1.__getitem__) == tgt.index(1.0)
+
+
+def test_normaliser_keeps_cs_tail_distinguishable_on_peaked_columns():
+    from services.duels.slot_model import Normaliser, Z_LIMIT
+
+    rows = [[4.0] for _ in range(70)] + [[4.2] for _ in range(15)] + [[5.0] for _ in range(8)] + [[6.0] for _ in range(7)]
+    norm = Normaliser.fit(rows)
+    z5 = norm.apply([5.0])[0]
+    z6 = norm.apply([6.0])[0]
+    assert z5 < Z_LIMIT and z5 < z6, "peaked IQR must not clip CS 5.0 and CS 6.0 to identical Z_LIMIT"
+
+
+def test_gate_valid_and_hr2_upper_cs_ceiling():
+    plain_ok = _features(**{"effective.ar": 8.2, "effective.cs": 6.2})
+    hr_ok = _features(**{"effective.ar": 10.0, "effective.cs": 8.06})
+    hr_extreme = _features(**{"effective.ar": 10.0, "effective.cs": 8.84})
+    hr_low = _features(**{"effective.ar": 10.0, "effective.cs": 5.46})
+    high_ar = _features(**{"effective.ar": 9.6, "effective.cs": 4.2})
+
+    assert kamerton.Example(plain_ok, {"NFHR": hr_ok}, "HR2", 1, 2024, stars=6.0).gate_valid()
+    assert not kamerton.Example(plain_ok, {"NFHR": hr_extreme}, "HR2", 2, 2024, stars=6.0).gate_valid()
+    assert not kamerton.Example(plain_ok, {"NFHR": hr_low}, "HR2", 3, 2024, stars=6.0).gate_valid()
+    assert not kamerton.Example(high_ar, {"NFHR": hr_low}, "HD2", 4, 2024, stars=6.0).gate_valid()
+
+    model = kamerton.StackedModel.fit(_examples(30), steps=60)
+    extreme = kamerton.Example(_map("aim", _Noise(9)), {"NFDT": _map("aim", _Noise(9)), "NFHR": hr_extreme}, "", 0, 0)
+    pred = kamerton.decide(model, extreme)
+    assert pred.probabilities.get("HR2", 0.0) == 0.0

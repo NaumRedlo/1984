@@ -133,7 +133,7 @@ async def _train(factory, steps: int, now: Optional[datetime], report=None) -> O
     raw_folds.append(("queue", [example for example in examples if example.decided and example.slot != kamerton.OTHER and held_out(example.set_id)]))
     checks = []
     for name, group in raw_folds:
-        held = [example for example in group if example.slot in kamerton.SLOTS]
+        held = [example for example in group if example.slot in kamerton.SLOTS and example.gate_valid()]
         sets = {example.set_id for example in group}
         rest = [example for example in examples if example.set_id not in sets]
         if held and len({example.slot for example in rest if example.slot in kamerton.SLOTS}) >= 2:

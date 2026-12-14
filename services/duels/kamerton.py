@@ -12,7 +12,7 @@ from services.duels import catalog
 from services.duels.features import FEATURE_VERSION
 from services.duels.gbdt import MulticlassGBDT
 from services.duels.rules import RESERVE_SLOTS, SLOTS
-from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel,
+from services.duels.slot_model import (HD2_MOST_AR, HR2_LEAST_CS, HR2_MOST_CS, OTHER, PATHS, SEEN, Normaliser, Prediction, SlotModel,
                                        _effective_weights, _get, _matrix, _numbers, _softmax, calibrate_slot_temperatures,
                                        calibrate_temperature, checked_normaliser, hd2_ar_limit, levels_of, report, seen_vector, targets_of, vector)
 
@@ -206,6 +206,14 @@ class Example:
         hr_cs = _get(self.views.get("NFHR") or {}, "effective.cs")
         return _get(self.plain, "effective.ar"), hr_cs if math.isfinite(hr_cs) else _get(self.plain, "effective.cs") * 1.3
 
+    def gate_valid(self) -> bool:
+        base_ar, hr_cs = self.gates()
+        if self.slot == "HD2" and base_ar > hd2_ar_limit(self.stars):
+            return False
+        if self.slot == "HR2" and not (HR2_LEAST_CS <= hr_cs <= HR2_MOST_CS):
+            return False
+        return True
+
 @dataclass
 class SkillModModel:
     skill_norm: Normaliser
@@ -256,7 +264,7 @@ class SkillModModel:
         found = {}
         for slot in self.classes:
             mod, parts = PARTS[slot]
-            if mod not in self.mod_weights or (slot == "HD2" and base_ar > ar_limit) or (slot == "HR2" and hr_cs < HR2_LEAST_CS):
+            if mod not in self.mod_weights or (slot == "HD2" and base_ar > ar_limit) or (slot == "HR2" and not (HR2_LEAST_CS <= hr_cs <= HR2_MOST_CS)):
                 continue
             view = VIEW_OF[mod]
             if view not in skills:
@@ -413,7 +421,7 @@ def nm3_penalty(logits: list[list[float]], truths: list[str], classes: tuple[str
         runner = max((i for i in range(len(classes)) if i != alt), key=row.__getitem__)
         candidates.append((row[alt] - row[runner], label, classes[runner], sid))
     hits = sum(label == "NM3" for _, label, _, _ in candidates)
-    if not hits or hits >= 0.70 * len(candidates):
+    if not hits or hits >= 0.85 * len(candidates):
         return 0.0
     support = truths.count("NM3")
     precision = hits / len(candidates)
@@ -475,7 +483,7 @@ class StackedModel:
             for at, example in enumerate(known):
                 if example.set_id in held:
                     outside[at] = layer.both(example.plain, example.views)
-        work_indices = [at for at, example in enumerate(known) if example.slot in SLOTS]
+        work_indices = [at for at, example in enumerate(known) if example.slot in SLOTS and example.gate_valid()]
         work_ex = [known[at] for at in work_indices]
         work_sets = sorted({example.set_id for example in work_ex})
         rows = [seen_vector(known[at].plain, known[at].views) + outside[at] for at in work_indices]
@@ -483,7 +491,8 @@ class StackedModel:
         also = [example.secondary if example.secondary in SLOTS else None for example in work_ex]
         shares = [example.share for example in work_ex]
         sample_weights = [example.weight() for example in work_ex]
-        slots = SlotModel.fit(rows, labels, strength, steps, rate, paths=SEEN + SKILL_PATHS,
+        slot_strength = max(strength, 0.03)
+        slots = SlotModel.fit(rows, labels, slot_strength, steps, rate, paths=SEEN + SKILL_PATHS,
                               also=also, share=shares, progress=reporter(STACK_FOLDS),
                               sample_weights=sample_weights, class_balance=CLASS_BALANCE)
         full_targets = targets_of(labels, slots.classes, also, shares)
@@ -506,7 +515,7 @@ class StackedModel:
                 tr_shares = [shares[i] for i in tr_idx]
                 tr_sw = [sample_weights[i] for i in tr_idx]
                 fold_model = SlotModel.fit(
-                    [rows[i] for i in tr_idx], tr_labels, strength, cal_steps, rate,
+                    [rows[i] for i in tr_idx], tr_labels, slot_strength, cal_steps, rate,
                     paths=SEEN + SKILL_PATHS, also=tr_also, share=tr_shares,
                     sample_weights=tr_sw, class_balance=CLASS_BALANCE,
                 )
@@ -526,7 +535,7 @@ class StackedModel:
                     ar_limit = hd2_ar_limit(work_ex[i].stars)
                     aligned_lin, aligned_gbdt = [], []
                     for c in slots.classes:
-                        if (c == "HD2" and base_ar > ar_limit) or (c == "HR2" and hr_cs < HR2_LEAST_CS):
+                        if (c == "HD2" and base_ar > ar_limit) or (c == "HR2" and not (HR2_LEAST_CS <= hr_cs <= HR2_MOST_CS)):
                             aligned_lin.append(-100.0)
                             aligned_gbdt.append(-100.0)
                         elif c in class_index:
@@ -592,7 +601,7 @@ class StackedModel:
         if self.nm3_offset:
             scores[model.classes.index("NM3")] -= self.nm3_offset
         ar_limit = hd2_ar_limit(stars)
-        allowed = [(name != "HD2" or base_ar <= ar_limit) and (name != "HR2" or hr_cs >= HR2_LEAST_CS) for name in model.classes]
+        allowed = [(name != "HD2" or base_ar <= ar_limit) and (name != "HR2" or HR2_LEAST_CS <= hr_cs <= HR2_MOST_CS) for name in model.classes]
         masked = [score if ok else -math.inf for score, ok in zip(scores, allowed)]
         best_raw = max(range(len(model.classes)), key=masked.__getitem__)
         base_temp = model.temperature if model.temperature > 0 else 1.0
@@ -959,7 +968,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256(b"kamerton-working-slots-v3;")
+    made = hashlib.sha256(b"kamerton-norm-gate-v5;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)
