@@ -48,6 +48,7 @@ async def main() -> None:
     await osu.initialize()
     telegram = Rows(AsyncSessionFactory, shared_signals)
     side = AppSide(osu, shutdown)
+    tokens_task = asyncio.create_task(invites.follow(shutdown), name="render_tokens")
     try:
         await side.start(telegram, telegram.linked)
         logger.info("The server is up without the bot in its process.")
@@ -55,6 +56,11 @@ async def main() -> None:
     finally:
         logger.info("Shutting down the server...")
         shutdown.set()
+        tokens_task.cancel()
+        try:
+            await tokens_task
+        except (asyncio.CancelledError, Exception):
+            pass
         await side.stop()
         await shared_signals.stop()
         await osu.close()

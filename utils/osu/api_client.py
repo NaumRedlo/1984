@@ -366,6 +366,8 @@ class OsuApiClient:
         key_type = "id" if isinstance(user, int) else "username"
         path = f"users/{user}/{mode}" if mode else f"users/{user}"
         data = await self._make_request("GET", path, params={"key": key_type}, bearer_token=oauth_token, strict=True)
+        if (not data or "id" not in data) and oauth_token:
+            data = await self._make_request("GET", path, params={"key": key_type}, strict=True)
         if not data or "id" not in data:
             return None
 
@@ -522,6 +524,11 @@ class OsuApiClient:
 
         user_model.player_pp = round_pp(stats.get("pp") or 0)
         user_model.global_rank = stats.get("global_rank") or 0
+        if hasattr(type(user_model), "country_rank"):
+            user_model.country_rank = stats.get("country_rank") or None
+        country_code = (stats.get("country_code") or "").strip().upper()
+        if len(country_code) == 2 and country_code != "XX":
+            user_model.country = country_code
         user_model.accuracy = round(float(stats.get("accuracy", 0.0)), 2)
         user_model.play_count = int(stats.get("play_count", 0))
         user_model.play_time = int(stats.get("play_time", 0))
@@ -889,6 +896,13 @@ class OsuApiClient:
             bearer_token=oauth_token,
             strict=True,
         )
+        if data is None and oauth_token:
+            data = await self._make_request(
+                "GET",
+                f"users/{user_id}/scores/best",
+                params=params,
+                strict=True,
+            )
         if not isinstance(data, list) or any(not isinstance(score, dict) or not score.get("id") for score in data):
             raise ValueError(f"Invalid best scores response for user {user_id}")
         return data

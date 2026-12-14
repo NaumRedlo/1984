@@ -25,11 +25,11 @@ TAKEN = "taken"
 GONE = "gone"
 
 class Rowless:
-    id = 0
     chat_id = None
 
     def __init__(self, player: Player) -> None:
         self._player = player
+        self.id = -int(player.id)
 
     @property
     def player_id(self) -> int:
@@ -57,8 +57,11 @@ def forget_everyone() -> None:
     _everyone_cache.clear()
 
 async def _everyone_cards(session, query: str, signed: set[int], signed_telegram: set[int]) -> tuple[list[dict[str, Any]], dict[int, Any]]:
+    from services.dossier_accounts import authenticated_player
+
     players = {player.id: player for player in (await session.execute(select(Player))).scalars().all()}
-    signed = signed | {player.id for player in players.values() if player.telegram_id in signed_telegram}
+    auth_ids = set((await session.scalars(select(Player.id).where(authenticated_player()))).all())
+    signed = signed | auth_ids | {player.id for player in players.values() if player.telegram_id in signed_telegram}
     grouped = await _rows_by_player(session, list(players))
     wanted = query.strip().lower()
     chosen = {
@@ -138,10 +141,18 @@ async def everyone_kept(session, viewer: int, *, signed: Iterable[int] = (), me:
 
 async def one(session, player_id: int, viewer: int, *, now: Optional[datetime] = None, signed: Iterable[int] = (),
               me: Optional[int] = None) -> Optional[dict[str, Any]]:
+    from services.dossier_accounts import authenticated_player
+
     player = await session.get(Player, player_id)
-    rows = (await _rows_by_player(session, [player_id])).get(player_id)
-    if player is None or (not rows and player_id not in signed and player_id != me):
+    if player is None:
         return None
+    rows = (await _rows_by_player(session, [player_id])).get(player_id)
+    if not rows and player_id not in signed and player_id != me:
+        is_auth = (await session.execute(
+            select(Player.id).where(Player.id == player_id, authenticated_player())
+        )).first() is not None
+        if not is_auth:
+            return None
     shown = _freshest(rows) if rows else Rowless(player)
     body = await _profile(session, shown, you=player_id == me or (bool(viewer) and player.telegram_id == viewer), now=now)
     body["player"] = player_id
@@ -170,6 +181,7 @@ async def signed_in(session, osu_user: dict[str, Any]) -> Optional[Player]:
         "country": country or None,
         "player_pp": _number(stats.get("pp")),
         "global_rank": _number(stats.get("global_rank")),
+        "country_rank": _number(stats.get("country_rank")) or None,
         "accuracy": round(float(stats.get("hit_accuracy") or 0.0), 2),
         "play_count": _number(stats.get("play_count")),
         "play_time": _number(stats.get("play_time")),
@@ -187,6 +199,9 @@ async def signed_in(session, osu_user: dict[str, Any]) -> Optional[Player]:
         for name, value in seen.items():
             if value is not None:
                 setattr(player, name, value)
+    from utils.title_progress import touch_activity_day
+
+    touch_activity_day(player)
     await session.flush()
     from services.leaderboard.snapshots import capture_player_snapshot
 

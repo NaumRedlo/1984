@@ -116,10 +116,12 @@ class LiveTracker:
                 await evaluate_recent_plays(user, plays, session)
             if synced > 0:
                 from utils.timeutils import utcnow
+                from utils.title_progress import touch_activity_day
 
                 now_utc = utcnow()
                 for user in users:
                     user.last_seen_at = now_utc
+                    touch_activity_day(user, now_utc.date())
             await session.commit()
         if synced > 0:
             self.hot[osu_user_id] = self.clock()

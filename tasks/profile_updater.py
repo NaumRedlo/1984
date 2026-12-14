@@ -237,7 +237,11 @@ class ProfileUpdater:
                     return "failed"
                 if any(o.player_id == current.id or (o.telegram_id and o.telegram_id == current.telegram_id)
                        for o in presence.present()):
-                    current.last_seen_at = utcnow()
+                    from utils.title_progress import touch_activity_day
+
+                    now_seen = utcnow()
+                    current.last_seen_at = now_seen
+                    touch_activity_day(current, now_seen.date())
                 await capture_player_snapshot(session, current)
                 rows = (await session.scalars(select(User).where(User.player_id == player_id))).all()
                 for user in rows:

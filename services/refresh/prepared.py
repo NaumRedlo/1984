@@ -43,12 +43,20 @@ class PreparedProfile:
         stats = None
         if mode == "stats_only" or needs_stats_sweep(player.last_api_update):
             stats = await api.get_user_data(player.osu_user_id, oauth_token=token)
+            if not stats and token:
+                token = None
+                stats = await api.get_user_data(player.osu_user_id, oauth_token=None)
             if not stats or stats.get("id") != player.osu_user_id:
                 raise ValueError("Profile response missing or belongs to another player")
         prepared = cls(stats=stats)
         if mode == "stats_only":
             return prepared
-        prepared.scores = await api.get_user_best_scores(player.osu_user_id, limit=100, oauth_token=token)
+        try:
+            prepared.scores = await api.get_user_best_scores(player.osu_user_id, limit=100, oauth_token=token)
+        except ValueError:
+            if not token:
+                raise
+            prepared.scores = await api.get_user_best_scores(player.osu_user_id, limit=100, oauth_token=None)
         if not isinstance(prepared.scores, list) or any(not isinstance(s, dict) or not s.get("id") for s in prepared.scores):
             raise ValueError("Invalid best scores response")
         enrichment_deadline = time.monotonic() + 20

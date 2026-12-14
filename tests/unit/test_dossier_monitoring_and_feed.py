@@ -299,3 +299,137 @@ def test_billing_tier_name_translates_between_ru_and_en():
         assert tier_name(en, "en") == en
     assert tier_name("Custom Tier", "en") == "Custom Tier"
     assert tier_name("", "en") == ""
+
+
+async def test_osu_only_player_id_matches_across_endpoints_and_oauth_fallback_accumulates_snapshots(factory, monkeypatch):
+    from db.models.oauth_token import OAuthToken
+    from services.refresh.prepared import PreparedProfile
+    from tasks.profile_updater import ProfileUpdater
+
+    now = datetime(2026, 12, 14, 12, 0, 0)
+
+    class _FallbackApi:
+        def __init__(self):
+            self.calls = []
+
+        async def get_user_data(self, osu_id, oauth_token=None):
+            self.calls.append(("data", osu_id, oauth_token))
+            if oauth_token:
+                return None  # simulated 401 from revoked/stale OAuth token
+            return {
+                "id": osu_id,
+                "username": "Mindee",
+                "country_code": "RU",
+                "pp": 5210,
+                "global_rank": 105000,
+                "country_rank": 4500,
+                "accuracy": 97.45,
+                "play_count": 6720,
+                "play_time": 230 * 3600,
+                "ranked_score": 10_000_000,
+                "total_hits": 2_000_000,
+                "total_score": 50_000_000,
+                "is_supporter": False,
+                "support_level": 0,
+                "has_supported": False,
+                "avatar_url": "https://a.ppy.sh/888",
+                "cover_url": "",
+                "level": 92,
+                "join_date": "2020-01-01T00:00:00+00:00",
+                "grade_counts": {"s": 10, "ss": 2},
+                "team": None,
+            }
+
+        async def get_user_best_scores(self, osu_id, limit=100, oauth_token=None):
+            self.calls.append(("best", osu_id, oauth_token))
+            if oauth_token:
+                raise ValueError("401 with oauth token")
+            return []
+
+        async def ranked_dates(self, beatmap_ids):
+            return {}
+
+    async with factory() as s:
+        player = await players.signed_in(s, {
+            "id": 888,
+            "username": "Mindee",
+            "country_code": "RU",
+            "statistics": {
+                "pp": 5086,
+                "global_rank": 110368,
+                "country_rank": 4634,
+                "hit_accuracy": 97.26,
+                "play_count": 6665,
+                "play_time": 227 * 3600,
+                "ranked_score": 9_500_000,
+                "total_hits": 1_900_000,
+                "total_score": 49_000_000,
+            },
+        })
+        assert player is not None
+        assert player.country_rank == 4634
+        assert player.active_streak == 1
+        s.add(OAuthToken(player_id=player.id, access_token_enc=b"stale"))
+        # Add an older daily snapshot inside the same week to check weekly gained
+        s.add(PlayerSnapshot(
+            player_id=player.id,
+            period_key="2026-12-10",
+            captured_at=now - timedelta(days=4),
+            player_pp=5000.0,
+            global_rank=112000,
+            country_rank=4700,
+            accuracy=97.10,
+            play_count=6600,
+            play_time=225 * 3600,
+            ranked_score=9_000_000,
+            total_hits=1_850_000,
+        ))
+        await s.commit()
+        pid = player.id
+
+    import tasks.profile_updater as pu
+    monkeypatch.setattr(pu, "AsyncSessionFactory", factory)
+
+    async def _stale_token(_player):
+        return "stale-oauth-token"
+
+    import services.oauth.token_manager as tm
+    monkeypatch.setattr(tm, "token_of", _stale_token)
+
+    api = _FallbackApi()
+    updater = ProfileUpdater(api)
+    assert await updater.run_job(pid, "stats_only") == "updated"
+    assert ("data", 888, "stale-oauth-token") in api.calls
+    assert ("data", 888, None) in api.calls
+
+    async with factory() as s:
+        refreshed = await s.get(Player, pid)
+        assert refreshed.player_pp == 5210
+        assert refreshed.country_rank == 4500
+
+        # players.one succeeds via authenticated_player() even with empty signed set,
+        # and uses the same -player_id as gather_server so Dossier's cache accepts it.
+        one_body = await players.one(s, pid, viewer=0, signed=(), now=now)
+        assert one_body is not None
+        assert one_body["id"] == -pid
+        assert one_body["player"] == pid
+        assert len(one_body["history"]) >= 2
+        assert one_body["history"][0]["country_rank"] == 4700
+
+        server_body = await community.gather_server(s, viewer=0, me=None, now=now)
+        card = next(p for p in server_body["people"] if p["player"] == pid)
+        assert card["id"] == -pid
+        # 2026-12-14 is Monday, so this week's anchor is today's signed_in snapshot (5086 -> 5210 = +124 pp)
+        assert card["gained"][0] == 124.0
+
+        all_body = await players.everyone(s, viewer=0, now=now)
+        listed = next(p for p in all_body["people"] if p["player"] == pid)
+        assert listed["id"] == -pid and listed["app"] is True
+
+    # Direct PreparedProfile.fetch fallback for best scores as well
+    async with factory() as s:
+        p = await s.get(Player, pid)
+        p.last_api_update = None
+        prepared = await PreparedProfile.fetch(api, p, "background_full", "stale-oauth-token", {}, set(), {"avatar": [], "cover": []})
+        assert prepared.scores == []
+        assert ("best", 888, None) in api.calls

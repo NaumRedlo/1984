@@ -388,15 +388,44 @@ async def _gather_server(session, now: Optional[datetime], chat_id: Optional[int
     )).scalars().all():
         best[row_of[row.player_id]].append(row)
 
+    outside_pids = [u.player_id for u in chosen_rows if u.id in outside_ids and u.player_id is not None]
+    outside_anchors: dict[int, PlayerSnapshot] = {}
+    if outside_pids:
+        week_day = naive(period_start_utc(period)).date().isoformat()
+        snaps = (await session.execute(
+            select(PlayerSnapshot)
+            .where(PlayerSnapshot.player_id.in_(outside_pids))
+            .order_by(PlayerSnapshot.player_id, PlayerSnapshot.captured_at)
+        )).scalars().all()
+        before_week: dict[int, PlayerSnapshot] = {}
+        in_week: dict[int, PlayerSnapshot] = {}
+        for snap in snaps:
+            if snap.period_key >= week_day:
+                in_week.setdefault(snap.player_id, snap)
+            else:
+                before_week[snap.player_id] = snap
+        for pid in outside_pids:
+            anchor = in_week.get(pid) or before_week.get(pid)
+            if anchor is not None:
+                outside_anchors[pid] = anchor
+
     people = []
     for u in chosen_rows:
         outside = u.id in outside_ids
+        if outside:
+            anchor = outside_anchors.get(u.player_id)
+            gained_row = [
+                round(float(grown), 2) if (grown := delta_for(u, anchor, key)) else 0.0
+                for key in DELTA_CATEGORIES
+            ] if anchor is not None else [0.0] * len(DELTA_CATEGORIES)
+        else:
+            gained_row = gained_chat.get(u.id, [0.0] * len(DELTA_CATEGORIES))
         card = person(
             u,
             titles=[row.title_code for row in unlocked[u.id]],
             top=[_play(row) for row in best[u.id][:TOP]],
             moved=moved_chat.get(u.id, [0] * len(DELTA_CATEGORIES)),
-            gained=gained_chat.get(u.id, [0.0] * len(DELTA_CATEGORIES)),
+            gained=gained_row,
             was=_was(anchors.get(u.id)) if not outside else None,
             you=False,
         )
@@ -667,7 +696,7 @@ async def _profile(session, mine, *, you: bool, now: Optional[datetime] = None) 
         select(LeaderboardSnapshot)
         .where(LeaderboardSnapshot.user_id == mine.id)
         .order_by(LeaderboardSnapshot.captured_at)
-    )).scalars().all() if getattr(mine, "id", 0) else []
+    )).scalars().all() if (getattr(mine, "id", 0) or 0) > 0 else []
     player_snaps = (await session.execute(
         select(PlayerSnapshot)
         .where(PlayerSnapshot.player_id == mine.player_id)

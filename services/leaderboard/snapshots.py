@@ -33,18 +33,21 @@ async def capture_player_snapshot(session, player: Player, *, now=None) -> bool:
     moment = now or utcnow()
     key = day_period_key(moment)
     existing = (await session.execute(
-        select(PlayerSnapshot.id).where(
+        select(PlayerSnapshot).where(
             PlayerSnapshot.player_id == player.id,
             PlayerSnapshot.period_key == key,
         )
-    )).first()
+    )).scalar_one_or_none()
     if existing is not None:
+        if existing.country_rank is None and getattr(player, "country_rank", None):
+            existing.country_rank = player.country_rank
         return False
     session.add(PlayerSnapshot(
         player_id=player.id,
         period_key=key,
         captured_at=moment,
         global_rank=player.global_rank,
+        country_rank=getattr(player, "country_rank", None),
         **anchor_values(player),
     ))
     return True
@@ -82,6 +85,7 @@ async def ensure_player_snapshots(session, *, now=None) -> int:
             period_key=key,
             captured_at=moment,
             global_rank=p.global_rank,
+            country_rank=getattr(p, "country_rank", None),
             **anchor_values(p),
         ))
     return len(missing)

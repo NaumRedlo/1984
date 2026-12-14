@@ -906,8 +906,11 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
                 user = await videos.player_of(session, owner)
             if user is not None:
                 from utils.timeutils import utcnow
+                from utils.title_progress import touch_activity_day
 
-                user.last_seen_at = utcnow()
+                now_seen = utcnow()
+                user.last_seen_at = now_seen
+                touch_activity_day(user, now_seen.date())
                 await session.commit()
         if user is None or not user.osu_user_id:
             return web.json_response({"error": "not registered"}, status=404)
@@ -931,8 +934,11 @@ def make_routes(queue: Optional[RenderQueue] = None, roster: Optional[Roster] = 
             if player is None:
                 return web.json_response({"error": "not registered"}, status=404)
             from utils.timeutils import utcnow
+            from utils.title_progress import touch_activity_day
 
-            player.last_seen_at = utcnow()
+            now_seen = utcnow()
+            player.last_seen_at = now_seen
+            touch_activity_day(player, now_seen.date())
             verdict, row = await witnessed.keep(session, player.id, told)
             osu_user_id = player.osu_user_id
         if verdict == witnessed.BAD:

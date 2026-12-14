@@ -56,6 +56,7 @@ class Player(Base):
     osu_username = Column(String(255), nullable=False)
     player_pp = Column(Integer, nullable=True)
     global_rank = Column(Integer, nullable=True)
+    country_rank = Column(Integer, nullable=True)
     country = Column(String(2), nullable=True)
     accuracy = Column(Float, nullable=True)
     play_count = Column(Integer, nullable=True)
