@@ -1,5 +1,6 @@
 import math
 from dataclasses import dataclass
+from typing import Optional
 
 SCALE = 173.7178
 START_RATING = 1500.0
@@ -10,6 +11,14 @@ RD_LEAST = 45.0
 RD_MOST = 350.0
 EPSILON = 0.000001
 STEPS_MOST = 1000
+SEED_THETA_CENTER = 6.0
+SEED_PER_STAR = 120.0
+SEED_RATING_MIN = 1200.0
+SEED_RATING_MAX = 1850.0
+SEED_RD = 280.0
+MARGIN_SWEEP_WEIGHT = 1.20
+MARGIN_STANDARD_WEIGHT = 1.00
+MARGIN_CLOSE_WEIGHT = 0.75
 
 class RatingFailure(ArithmeticError):
     pass
@@ -24,6 +33,24 @@ class Rating:
 class Game:
     opponent: Rating
     score: float
+    weight: float = 1.0
+
+def seed_from_theta(theta: Optional[float], u: float = 1.2) -> Rating:
+    if theta is None or not math.isfinite(theta):
+        return Rating(START_RATING, START_RD, START_SIGMA)
+    conf = max(0.35, min(1.0, (1.35 - float(u)) / 1.10)) if math.isfinite(u) else 0.35
+    seeded = max(SEED_RATING_MIN, min(SEED_RATING_MAX, START_RATING + (float(theta) - SEED_THETA_CENTER) * SEED_PER_STAR * conf))
+    return Rating(seeded, SEED_RD, START_SIGMA)
+
+def series_weight(wins_a: int, wins_b: int, reason: str = "played") -> float:
+    if reason == "played" and max(wins_a, wins_b) >= 3 and 0 <= min(wins_a, wins_b) < max(wins_a, wins_b):
+        diff = abs(wins_a - wins_b)
+        if diff >= 3:
+            return MARGIN_SWEEP_WEIGHT
+        if diff == 2:
+            return MARGIN_STANDARD_WEIGHT
+        return MARGIN_CLOSE_WEIGHT
+    return MARGIN_STANDARD_WEIGHT
 
 def _finite(*values: float) -> None:
     if not all(math.isfinite(value) for value in values):
@@ -79,11 +106,14 @@ def update(player: Rating, games: list[Game], tau: float = TAU) -> Rating:
     phi = player.rd / SCALE
     total, impact = 0.0, 0.0
     for game in games:
+        w = float(game.weight)
+        if not math.isfinite(w) or w <= 0.0:
+            raise RatingFailure("game weight must be positive")
         mu_j = (game.opponent.rating - START_RATING) / SCALE
         g = _g(game.opponent.rd / SCALE)
         expected = 1 / (1 + math.exp(-g * (mu - mu_j)))
-        total += g * g * expected * (1 - expected)
-        impact += g * (game.score - expected)
+        total += w * g * g * expected * (1 - expected)
+        impact += w * g * (game.score - expected)
     if total <= 0:
         raise RatingFailure("no information in the games")
     v = 1 / total

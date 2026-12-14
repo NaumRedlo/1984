@@ -1,17 +1,17 @@
 import asyncio
 import os
 import random
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from db.models.duel_catalog import DuelCorpusLabel, DuelMapAnalysis, DuelMapAssignment, DuelMapRevision, DuelTrainingExample
 from services.duels import catalog, corpus, mirrors, tags
 from services.duels.features import FEATURE_VERSION, analyse, apply_mods
 from services.duels.generator import SLOT_MODS
 from services.duels.osu_file import OsuFileError, parse
-from services.duels.rules import HR2_CS_LIMIT, min_length_for
+from services.duels.rules import HR2_CS_LIMIT, in_catalogue, min_length_for
 from utils.timeutils import utcnow
 
 MOD_BITS = {"NF": 1, "HD": 8, "HR": 16, "DT": 64}
@@ -607,27 +607,47 @@ def resolved(example, labels: dict[tuple, str]) -> tuple[Optional[str], bool]:
     chosen = corpus.read_back(chosen, example.original_slot)
     return (None if chosen == corpus.EXCLUDED else chosen), verified
 
-def missing_query(versions: Optional[tuple[str, ...]] = None):
+MISSING_STATUS = "missing"
+MISSING_RETRY_AFTER = timedelta(days=7)
+
+
+def missing_query(versions: Optional[tuple[str, ...]] = None, *, retry_after: Optional[timedelta] = MISSING_RETRY_AFTER,
+                  now: Optional[datetime] = None):
     query = select(DuelTrainingExample).where(DuelTrainingExample.revision_hash.is_(None), DuelTrainingExample.excluded.isnot(True))
-    return query.where(DuelTrainingExample.corpus_version.in_(versions)) if versions is not None else query
+    if versions is not None:
+        query = query.where(DuelTrainingExample.corpus_version.in_(versions))
+    if retry_after is not None:
+        cutoff = (now or utcnow()) - retry_after
+        query = query.where(or_(
+            DuelTrainingExample.ranked_status.is_(None),
+            DuelTrainingExample.ranked_status != MISSING_STATUS,
+            DuelTrainingExample.fetched_at <= cutoff,
+        ))
+    return query
 
 async def load_missing(factory, fetch, folder: str, pause: float = 1.0, report=print, now: Optional[datetime] = None,
-                       versions: Optional[tuple[str, ...]] = None, progress=None, osu=None) -> dict[str, int]:
+                       versions: Optional[tuple[str, ...]] = None, progress=None, osu=None,
+                       retry_after: Optional[timedelta] = MISSING_RETRY_AFTER) -> dict[str, int]:
     now = now or utcnow()
     async with factory() as session:
-        waiting = (await session.scalars(missing_query(versions))).all()
+        waiting = (await session.scalars(missing_query(versions, retry_after=retry_after, now=now))).all()
     counted: dict[str, int] = {}
     for done, row in enumerate(waiting, 1):
         example = corpus.Example(row.year, row.stage, row.original_slot, int(row.beatmap_id),
                                  int(row.beatmapset_id) if row.beatmapset_id else None, row.source)
         digest = await _example_file(factory, fetch, example, folder, now, osu=osu)
-        if digest:
-            async with factory() as session:
-                held = await session.get(DuelTrainingExample, row.id)
-                revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.hash == digest))
-                held.revision_hash = digest
-                if held.beatmapset_id is None and revision is not None and revision.beatmapset_id:
-                    held.beatmapset_id = revision.beatmapset_id
+        async with factory() as session:
+            held = await session.get(DuelTrainingExample, row.id)
+            if held is not None:
+                if digest:
+                    revision = await session.scalar(select(DuelMapRevision).where(DuelMapRevision.hash == digest))
+                    held.revision_hash = digest
+                    if held.beatmapset_id is None and revision is not None and revision.beatmapset_id:
+                        held.beatmapset_id = revision.beatmapset_id
+                    if held.ranked_status == MISSING_STATUS:
+                        held.ranked_status = None
+                else:
+                    held.ranked_status = MISSING_STATUS
                 held.fetched_at = utcnow()
                 await session.commit()
         outcome = "filed" if digest else "no_file"
@@ -733,8 +753,32 @@ async def reassess(factory, model, now: Optional[datetime] = None) -> dict[str, 
                 prediction = model.predict(plain, plain["effective"]["ar"], views["NFHR"]["effective"]["cs"], views, stars=plain_stars)
             except TypeError:
                 prediction = model.predict(plain, plain["effective"]["ar"], views["NFHR"]["effective"]["cs"], views)
+            why = kamerton.refusal(prediction)
+            if why is None and prediction.slot in SLOT_MODS:
+                revision = await session.scalar(
+                    select(DuelMapRevision).where(
+                        DuelMapRevision.beatmap_id == assignment.beatmap_id,
+                        DuelMapRevision.hash == assignment.revision_hash,
+                    )
+                ) if assignment.revision_hash else None
+                slotted_mods = "".join(SLOT_MODS[prediction.slot])
+                if slotted_mods == SEEN_AS:
+                    slot_stars = plain_stars
+                else:
+                    slotted = await session.scalar(
+                        select(DuelMapAnalysis).where(
+                            DuelMapAnalysis.revision_hash == assignment.revision_hash,
+                            DuelMapAnalysis.mods == slotted_mods,
+                            DuelMapAnalysis.feature_version == FEATURE_VERSION,
+                        )
+                    )
+                    slot_stars = float(slotted.stars) if slotted is not None and slotted.stars is not None else plain_stars
+                if slot_stars is not None and not in_catalogue(slot_stars):
+                    why = "stars_range"
+                elif catalog.slot_warnings(prediction.slot, revision, plain, views.get("NFHR"), stars=slot_stars, check_short_min=15.0):
+                    why = "rule_blocked"
             outcome = await catalog.reconsider(session, int(assignment.beatmap_id), prediction.slot, prediction.probability, prediction.margin,
-                                               model.version, kamerton.refusal(prediction), now)
+                                               model.version, why, now)
             if outcome is None:
                 continue
             said = f"{outcome} {prediction.slot}" if outcome in ("proposed", "moved", "kept") else outcome

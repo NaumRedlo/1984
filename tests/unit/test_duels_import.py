@@ -898,6 +898,50 @@ async def test_a_training_job_fetches_its_batches_maps_first_and_says_so(factory
     assert asked == [] and training.snapshot(second)["fetch_total"] == 0
 
 
+async def test_unfetchable_batch_maps_enter_cooldown_until_retry_window(factory, tmp_path):
+    from datetime import timedelta
+    from db.models.duel import DuelRole
+    from db.models.duel_catalog import DuelTrainingExample
+    from db.models.player import Player
+    from services.duels import balance, training
+    from utils.timeutils import utcnow
+
+    async with factory() as session:
+        session.add(Player(id=1, osu_user_id=101, osu_username="naum"))
+        await session.flush()
+        session.add(DuelRole(player_id=1, role=balance.BALANCE_REVIEWER))
+        await session.commit()
+    await balance.add_tournament(factory, 1, "Custom Cup", 2026, "NM1 https://osu.ppy.sh/b/999001", "тест")
+    assert await training.missing_files(factory) == 1
+
+    async def always_missing(address):
+        return None
+
+    t0 = utcnow()
+    res = await importer.load_missing(factory, always_missing, str(tmp_path), pause=0, now=t0)
+    assert res == {"no_file": 1}
+    assert await training.missing_files(factory) == 0, "missing maps should not retry on every training start"
+
+    async with factory() as session:
+        row = await session.scalar(select(DuelTrainingExample).where(DuelTrainingExample.beatmap_id == 999001))
+        assert row.ranked_status == importer.MISSING_STATUS
+        row.fetched_at = t0 - importer.MISSING_RETRY_AFTER - timedelta(minutes=1)
+        await session.commit()
+
+    assert await training.missing_files(factory) == 1
+    raw = _map(999001)
+
+    async def found_now(address):
+        return raw if "/osu/999001" in address else None
+
+    res2 = await importer.load_missing(factory, found_now, str(tmp_path), pause=0, osu=Osu())
+    assert res2 == {"filed": 1}
+    assert await training.missing_files(factory) == 0
+    async with factory() as session:
+        row = await session.scalar(select(DuelTrainingExample).where(DuelTrainingExample.beatmap_id == 999001))
+        assert row.revision_hash is not None and row.ranked_status is None
+
+
 async def test_hunt_prefers_slot_fitting_maps_and_falls_back_to_osu_search(factory, monkeypatch):
     assert importer.fits_slot({"ar": 8.0, "cs": 4.0, "length": 120}, "HD2")
     assert not importer.fits_slot({"ar": 9.3, "cs": 4.0, "length": 120}, "HD2")
@@ -997,3 +1041,45 @@ async def test_fits_slot_and_ingest_block_deterministic_rule_violations(factory,
     async with factory() as session:
         assignment = await session.get(DuelMapAssignment, 59)
         assert assignment.slot is None and assignment.state == "UNASSIGNED"
+
+
+async def test_reassess_revokes_auto_assigned_map_when_deterministic_rules_fail(factory, tmp_path):
+    from services.duels import catalog
+    from services.duels.features import FEATURE_VERSION
+    from services.duels.slot_model import Prediction
+
+    digest = "c" * 32
+    async with factory() as session:
+        session.add(DuelMapRevision(
+            beatmap_id=60, beatmapset_id=600, hash=digest, status="ok",
+            ranked_status="ranked", title="Short DT", version="Insane", mapper="Meg",
+        ))
+        session.add(DuelMapAssignment(
+            beatmap_id=60, slot="DT1", state=catalog.AUTO_ASSIGNED, revision_hash=digest,
+            admitted=True, confidence=0.92, margin=0.45,
+        ))
+        session.add(DuelMapAnalysis(
+            revision_hash=digest, mods="NF", engine_version="test", feature_version=FEATURE_VERSION,
+            model_version="v", stars=5.2, features={"effective": {"ar": 9.0, "cs": 4.0}, "length_seconds": 90.0},
+        ))
+        session.add(DuelMapAnalysis(
+            revision_hash=digest, mods="NFHR", engine_version="test", feature_version=FEATURE_VERSION,
+            model_version="v", stars=5.6, features={"effective": {"ar": 10.0, "cs": 5.2}, "length_seconds": 90.0},
+        ))
+        session.add(DuelMapAnalysis(
+            revision_hash=digest, mods="NFDT", engine_version="test", feature_version=FEATURE_VERSION,
+            model_version="v", stars=6.8, features={"effective": {"ar": 10.3, "cs": 4.0}, "length_seconds": 60.0},
+        ))
+        await session.commit()
+
+    class SureDT:
+        version = "kamerton-reassess-test"
+
+        def predict(self, *args, **kwargs):
+            return Prediction("DT1", 0.94, 0.50, {"DT1": 0.94}, False)
+
+    counts = await importer.reassess(factory, SureDT())
+    assert counts.get("revoked") == 1
+    async with factory() as session:
+        after = await session.get(DuelMapAssignment, 60)
+        assert after.slot is None and after.state == catalog.UNASSIGNED

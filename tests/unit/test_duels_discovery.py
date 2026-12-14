@@ -122,3 +122,34 @@ async def test_inspect_rejects_doubted_and_short_for_predicted_slot(factory, tmp
 
     short_entry = dict(beatmap_id=94, beatmapset_id=94, status="ranked", length=90, stars=5.0, title="Clean")
     assert await discovery.inspect(factory, None, Osu(), str(tmp_path), short_entry, Model()) is None
+
+
+async def test_candidates_prioritize_deficit_slots_before_populated_slots(factory, monkeypatch):
+    from services.duels import balance
+
+    cached_rows = [
+        Candidate(100 + i, 100 + i, f"m{i}", "DT1", 6.0, "confident", 0.95, f"{100 + i:032x}", source="model")
+        for i in range(4)
+    ]
+
+    async def fake_working_model(_factory):
+        return Model()
+
+    async def fake_cached(_factory, _model, _blocked):
+        return list(cached_rows)
+
+    queried_ranges = []
+
+    async def fake_search(fetch, status, offset, limit, least, most, text=""):
+        queried_ranges.append((least, most))
+        return "mirror", [], 0
+
+    monkeypatch.setattr(balance, "working_model", fake_working_model)
+    monkeypatch.setattr(discovery, "cached", fake_cached)
+    monkeypatch.setattr(mirrors, "search", fake_search)
+
+    aims = {"DT1": 6.0, "NM3": 5.5}
+    await discovery.candidates(factory, Osu(), aims, seed="prio-seed")
+    assert queried_ranges, "expected discovery to search for missing slots"
+    first_low, first_high = queried_ranges[0]
+    assert first_low <= 5.5 <= first_high, "slot with 0 cached maps (NM3) must be queried before DT1 (4 cached maps)"

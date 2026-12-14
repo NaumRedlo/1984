@@ -297,3 +297,25 @@ async def test_queue_uses_inactivity_adjusted_rd_without_writing_ratings(factory
         first, second = await matchmaker._seekers(session, NOW, lambda _: True)
         assert 60 < first.rd < second.rd == 350
         assert held.rd == 60 and not session.dirty
+
+
+async def test_uninitialized_seekers_are_soft_seeded_from_portfolio_theta(factory):
+    from db.models.duel import DuelSkillObservation
+
+    await _queue(factory, 1, NOW)
+    await _queue(factory, 2, NOW)
+    async with factory() as session:
+        for i in range(6):
+            session.add(DuelSkillObservation(
+                player_id=1, source="submitted", beatmap_id=700 + i, slot="NM1", mods=["NF"],
+                stars=5.2, quality=0.88, value=5.25, weight=1.0, verified=True, played_at=NOW - timedelta(days=i + 1),
+            ))
+            session.add(DuelSkillObservation(
+                player_id=2, source="submitted", beatmap_id=800 + i, slot="NM1", mods=["NF"],
+                stars=7.8, quality=0.88, value=7.85, weight=1.0, verified=True, played_at=NOW - timedelta(days=i + 1),
+            ))
+        await session.commit()
+        seekers = {s.player_id: s for s in await matchmaker._seekers(session, NOW, lambda _: True)}
+    assert seekers[1].rating < 1500.0 < seekers[2].rating
+    assert seekers[1].rd == seekers[2].rd == pytest.approx(280.0)
+    assert matchmaker.price(seekers[1], seekers[2], 0, False) is None

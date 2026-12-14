@@ -24,7 +24,7 @@ PARAMETERS = {
     "created_room_limit": 4,
     "managed_room_limit": 4,
     "calibration_series": 5,
-    "rating_period_seconds": 3600,
+    "rating_period_seconds": 0,
     "max_disconnect_recoveries": 2,
     "max_tie_replays": 2,
     "api_duels_requests_per_minute": 30,

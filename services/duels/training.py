@@ -89,7 +89,7 @@ async def reanalyse_stored(factory, report, folder: Optional[str] = None) -> dic
     missing = await missing_reanalysis(factory, target)
     if not missing:
         return {}
-    report(phase="fetching", fetched=0, fetch_total=missing)
+    report(phase="reanalysing", fetched=0, fetch_total=missing)
     processed = 0
 
     def on_item(_text: str) -> None:

@@ -1,9 +1,9 @@
 import hashlib
 import json
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from db.models.duel import Duel, DuelGlicko, DuelParticipant, DuelRatingChange, DuelRatingPeriod, DuelRatingResult
 from services.duels import glicko
@@ -14,42 +14,72 @@ from utils.timeutils import utcnow
 logger = get_logger("duels.rating")
 
 VERSION = "glicko2-v1"
-PERIOD_SECONDS = PARAMETERS["rating_period_seconds"]
+LEGACY_PERIOD_SECONDS = 3600
+PERIOD_SECONDS = LEGACY_PERIOD_SECONDS
+UNIX_PERIOD_CUTOFF = 1_000_000_000
 EPOCH = datetime(1970, 1, 1)
 WEEK_EPOCH = datetime(1970, 1, 5)
 WEEK_SECONDS = 7 * 24 * 3600
 IDLE_PERIOD_SECONDS = WEEK_SECONDS
 
+
+def moment_period(moment: datetime) -> int:
+    return int((moment - EPOCH).total_seconds())
+
+
 def period_of(moment: datetime) -> int:
-    return int((moment - EPOCH).total_seconds()) // PERIOD_SECONDS
+    return moment_period(moment)
+
 
 def period_end(period: int) -> datetime:
-    return EPOCH + timedelta(seconds=(period + 1) * PERIOD_SECONDS)
+    if period >= UNIX_PERIOD_CUTOFF:
+        return EPOCH + timedelta(seconds=period)
+    return EPOCH + timedelta(seconds=(period + 1) * LEGACY_PERIOD_SECONDS)
+
+
+def _period_seconds(period: int) -> int:
+    return period if period >= UNIX_PERIOD_CUTOFF else period * LEGACY_PERIOD_SECONDS
+
+
+def is_uninitialized(row: Optional[DuelGlicko]) -> bool:
+    if row is None:
+        return True
+    return (
+        row.last_period is None
+        and row.calibration_count == 0
+        and row.rating == glicko.START_RATING
+        and row.rd == glicko.START_RD
+        and row.sigma == glicko.START_SIGMA
+    )
+
+
+async def seed_for_player(session, player_id: int, now: datetime) -> glicko.Rating:
+    from services.duels import portfolio
+
+    seen = await portfolio.observations_of(session, player_id)
+    if not seen:
+        return glicko.Rating()
+    est = portfolio.estimate(seen, now)
+    return glicko.seed_from_theta(est.theta, est.u)
+
 
 def week_of(moment: datetime) -> int:
     return int((moment - WEEK_EPOCH).total_seconds()) // WEEK_SECONDS
 
+
 def week_start(week: int) -> datetime:
     return WEEK_EPOCH + timedelta(seconds=week * WEEK_SECONDS)
+
 
 def next_week_start(moment: datetime) -> datetime:
     return week_start(week_of(moment) + 1)
 
-async def record(session, duel: Duel, people: list[DuelParticipant], reason: str, now: datetime, version: str = VERSION) -> int:
-    if duel.mode != "rated" or duel.winner_id is None:
-        return 0
-    period = period_of(now)
-    made = 0
-    for person in people:
-        other = next(p for p in people if p.player_id != person.player_id)
-        session.add(DuelRatingResult(version=version, duel_id=duel.id, player_id=person.player_id, opponent_id=other.player_id,
-                                     result=1.0 if duel.winner_id == person.player_id else 0.0, calibrates=reason == "played",
-                                     reason=reason, period=period))
-        made += 1
-    return made
 
-async def _held(session, player_id: int, version: str) -> DuelGlicko:
-    row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player_id, DuelGlicko.version == version))
+async def _held(session, player_id: int, version: str, *, for_update: bool = False) -> DuelGlicko:
+    query = select(DuelGlicko).where(DuelGlicko.player_id == player_id, DuelGlicko.version == version)
+    if for_update:
+        query = query.with_for_update()
+    row = await session.scalar(query)
     if row is None:
         row = DuelGlicko(player_id=player_id, version=version, rating=glicko.START_RATING, rd=glicko.START_RD,
                          sigma=glicko.START_SIGMA, calibration_count=0)
@@ -57,13 +87,73 @@ async def _held(session, player_id: int, version: str) -> DuelGlicko:
         await session.flush()
     return row
 
-def as_rating(row: DuelGlicko, period: int) -> glicko.Rating:
+
+def as_rating(row: DuelGlicko, at: Union[int, datetime]) -> glicko.Rating:
     current = glicko.Rating(row.rating, row.rd, row.sigma)
-    skipped = period - row.last_period - 1 if row.last_period is not None else 0
-    if skipped <= 0:
+    if row.last_period is None:
         return current
-    idle_units = (skipped * PERIOD_SECONDS) / IDLE_PERIOD_SECONDS
+    if isinstance(at, int) and at < UNIX_PERIOD_CUTOFF and row.last_period < UNIX_PERIOD_CUTOFF:
+        skipped = at - row.last_period - 1
+        if skipped <= 0:
+            return current
+        elapsed = skipped * LEGACY_PERIOD_SECONDS
+    else:
+        now_sec = moment_period(at) if isinstance(at, datetime) else _period_seconds(at)
+        last_sec = _period_seconds(row.last_period)
+        elapsed = max(0, now_sec - last_sec)
+    if elapsed <= 0:
+        return current
+    idle_units = elapsed / IDLE_PERIOD_SECONDS
     return glicko.idle(current, idle_units)
+
+
+async def record(session, duel: Duel, people: list[DuelParticipant], reason: str, now: datetime, version: str = VERSION) -> int:
+    if duel.mode != "rated" or duel.winner_id is None or len(people) != 2:
+        return 0
+    player_ids = sorted(person.player_id for person in people)
+    rows = {pid: await _held(session, pid, version, for_update=True) for pid in player_ids}
+    max_change_period = await session.scalar(
+        select(func.max(DuelRatingChange.period)).where(
+            DuelRatingChange.version == version,
+            DuelRatingChange.player_id.in_(player_ids),
+        )
+    ) or 0
+    max_last_period = max(
+        (r.last_period for r in rows.values() if r.last_period is not None and r.last_period >= UNIX_PERIOD_CUTOFF),
+        default=0,
+    )
+    period = max(moment_period(now), int(max_change_period) + 1, int(max_last_period) + 1)
+    start: dict[int, glicko.Rating] = {}
+    for pid in player_ids:
+        start[pid] = await seed_for_player(session, pid, now) if is_uninitialized(rows[pid]) else as_rating(rows[pid], now)
+    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), reason)
+    payload_rows = []
+    outcomes: list[tuple[int, int, float]] = []
+    for pid in player_ids:
+        other = next(p for p in player_ids if p != pid)
+        score = 1.0 if duel.winner_id == pid else 0.0
+        outcomes.append((pid, other, score))
+        payload_rows.append([duel.id, pid, other, score, weight])
+    digest = hashlib.sha256(json.dumps(payload_rows, separators=(",", ":")).encode()).hexdigest()
+    for pid, other, score in outcomes:
+        after = glicko.update(start[pid], [glicko.Game(start[other], score, weight)])
+        held = rows[pid]
+        session.add(DuelRatingResult(
+            version=version, duel_id=duel.id, player_id=pid, opponent_id=other,
+            result=score, calibrates=(reason == "played"), reason=reason, period=period, processed_at=now,
+        ))
+        session.add(DuelRatingChange(
+            version=version, period=period, player_id=pid,
+            before={"rating": start[pid].rating, "rd": start[pid].rd, "sigma": start[pid].sigma},
+            after={"rating": after.rating, "rd": after.rd, "sigma": after.sigma, "weight": weight},
+            input_hash=digest,
+        ))
+        held.rating, held.rd, held.sigma = after.rating, after.rd, after.sigma
+        held.last_period = period
+        held.calibration_count += 1 if reason == "played" else 0
+        held.updated_at = now
+    return 2
+
 
 async def process(factory, period: int, now: Optional[datetime] = None, version: str = VERSION) -> str:
     now = now or utcnow()
@@ -84,17 +174,31 @@ async def process(factory, period: int, now: Optional[datetime] = None, version:
                                                DuelRatingResult.processed_at.is_(None))
                 .order_by(DuelRatingResult.player_id, DuelRatingResult.duel_id)
             )).all())
+            duel_ids = sorted({result.duel_id for result in results})
+            duels = {
+                duel.id: duel
+                for duel in (await session.scalars(select(Duel).where(Duel.id.in_(duel_ids or [""])))).all()
+            }
             players = sorted({result.player_id for result in results} | {result.opponent_id for result in results})
-            rows = {player: await _held(session, player, version) for player in players}
-            start = {player: as_rating(rows[player], period) for player in players}
+            rows = {player: await _held(session, player, version, for_update=True) for player in players}
+            start = {
+                player: (await seed_for_player(session, player, now) if is_uninitialized(rows[player]) else as_rating(rows[player], period))
+                for player in players
+            }
             digest = hashlib.sha256(json.dumps([[r.duel_id, r.player_id, r.opponent_id, r.result] for r in results],
                                                separators=(",", ":")).encode()).hexdigest()
             for player in sorted({result.player_id for result in results}):
-                games = [glicko.Game(start[result.opponent_id], result.result) for result in results if result.player_id == player]
+                games = []
+                for result in results:
+                    if result.player_id != player:
+                        continue
+                    duel = duels.get(result.duel_id)
+                    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), result.reason) if duel is not None else 1.0
+                    games.append(glicko.Game(start[result.opponent_id], result.result, weight))
                 after = glicko.update(start[player], games)
                 held = rows[player]
                 session.add(DuelRatingChange(version=version, period=period, player_id=player,
-                                             before={"rating": held.rating, "rd": held.rd, "sigma": held.sigma},
+                                             before={"rating": start[player].rating, "rd": start[player].rd, "sigma": start[player].sigma},
                                              after={"rating": after.rating, "rd": after.rd, "sigma": after.sigma}, input_hash=digest))
                 held.rating, held.rd, held.sigma = after.rating, after.rd, after.sigma
                 held.last_period = period
@@ -128,18 +232,38 @@ async def sweep(factory, now: Optional[datetime] = None, version: str = VERSION)
 async def projection(session, duel: Duel, viewer_id: Optional[int], version: str = VERSION) -> Optional[dict[str, int]]:
     if duel.mode != "rated" or duel.winner_id is None or viewer_id is None:
         return None
+    recorded = await session.scalar(
+        select(DuelRatingResult).where(
+            DuelRatingResult.version == version,
+            DuelRatingResult.duel_id == duel.id,
+            DuelRatingResult.player_id == viewer_id,
+        )
+    )
+    if recorded is not None and recorded.processed_at is not None:
+        change = await session.scalar(
+            select(DuelRatingChange).where(
+                DuelRatingChange.version == version,
+                DuelRatingChange.period == recorded.period,
+                DuelRatingChange.player_id == viewer_id,
+            )
+        )
+        if change is not None:
+            return {"before": round(change.before["rating"]), "after": round(change.after["rating"])}
     people = (await session.scalars(select(DuelParticipant).where(DuelParticipant.duel_id == duel.id))).all()
     if viewer_id not in {person.player_id for person in people} or len(people) != 2:
         return None
     other = next(person.player_id for person in people if person.player_id != viewer_id)
-    period = period_of(duel.finalized_at or utcnow())
+    now = duel.finalized_at or utcnow()
 
     async def held(player_id: int) -> glicko.Rating:
         row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player_id, DuelGlicko.version == version))
-        return as_rating(row, period) if row is not None else glicko.Rating()
+        if is_uninitialized(row):
+            return await seed_for_player(session, player_id, now)
+        return as_rating(row, now)
 
+    weight = glicko.series_weight(int(duel.wins_a or 0), int(duel.wins_b or 0), duel.outcome_reason or "played")
     before = await held(viewer_id)
-    after = glicko.update(before, [glicko.Game(await held(other), 1.0 if duel.winner_id == viewer_id else 0.0)])
+    after = glicko.update(before, [glicko.Game(await held(other), 1.0 if duel.winner_id == viewer_id else 0.0, weight)])
     return {"before": round(before.rating), "after": round(after.rating)}
 
 async def _banners(session, people: list[DuelParticipant], now: datetime) -> dict[int, str]:
@@ -201,14 +325,28 @@ async def standing(factory, player_id: int, now: Optional[datetime] = None, vers
     now = now or utcnow()
     async with factory() as session:
         row = await session.scalar(select(DuelGlicko).where(DuelGlicko.player_id == player_id, DuelGlicko.version == version))
-    if row is None:
-        return {"calibrating": True, "played": 0, "needed": PARAMETERS["calibration_series"], "rating": None, "rd": None,
-                "next_update": period_end(period_of(now)).isoformat() + "Z"}
-    shown = as_rating(row, period_of(now))
+        if is_uninitialized(row):
+            shown = await seed_for_player(session, player_id, now)
+            return {
+                "calibrating": True,
+                "played": 0,
+                "needed": PARAMETERS["calibration_series"],
+                "rating": None,
+                "rd": round(shown.rd),
+                "provisional": round(shown.rating),
+                "next_update": None,
+            }
+    shown = as_rating(row, now)
     calibrating = row.calibration_count < PARAMETERS["calibration_series"]
-    return {"calibrating": calibrating, "played": row.calibration_count, "needed": PARAMETERS["calibration_series"],
-            "rating": None if calibrating else round(shown.rating), "rd": round(shown.rd), "provisional": round(shown.rating),
-            "next_update": period_end(period_of(now)).isoformat() + "Z"}
+    return {
+        "calibrating": calibrating,
+        "played": row.calibration_count,
+        "needed": PARAMETERS["calibration_series"],
+        "rating": None if calibrating else round(shown.rating),
+        "rd": round(shown.rd),
+        "provisional": round(shown.rating),
+        "next_update": None,
+    }
 
 
 async def _apply_reset(session, now: datetime, version: str, audit_version: str, audit_period: int, reason: str) -> int:

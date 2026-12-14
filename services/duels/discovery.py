@@ -14,10 +14,10 @@ from utils.logger import get_logger
 from utils.timeutils import utcnow
 
 logger = get_logger("duels.discovery")
-SEARCH_SECONDS = 12
-MAPS_MOST = 8
+SEARCH_SECONDS = 20
+MAPS_MOST = 14
 CACHE_MOST = 512
-CACHED_ENOUGH = 3
+CACHED_ENOUGH = 5
 
 async def excluded(session) -> set[int]:
     assigned = await session.scalars(select(DuelMapAssignment.beatmap_id))
@@ -134,9 +134,13 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
     async with factory() as session:
         blocked = await excluded(session)
     found = await cached(factory, model, blocked)
+
+    def cached_for(slot: str, target: float) -> int:
+        return sum(1 for c in found if c.slot == slot and abs(c.stars - target) <= generator.WIDE_CORRIDOR)
+
     missing = {
         slot: target for slot, target in aims.items()
-        if sum(1 for c in found if c.slot == slot and abs(c.stars - target) <= generator.WIDE_CORRIDOR) < CACHED_ENOUGH
+        if cached_for(slot, target) < CACHED_ENOUGH
     }
     if not missing:
         return found
@@ -145,31 +149,40 @@ async def candidates(factory, osu, aims: dict[str, float], seed: str) -> list[Ca
     for slot, target in missing.items():
         low, high = importer.search_range(max(0.0, target - generator.WIDE_CORRIDOR), target + generator.WIDE_CORRIDOR, slot)
         band = (round(low, 2), round(high, 2))
-        ranges.append((band, slot))
-    rng.shuffle(ranges)
+        ranges.append((cached_for(slot, target), rng.random(), band, slot))
+    ranges.sort(key=lambda item: (item[0], item[1]))
+    ordered_ranges = [(band, slot) for _, _, band, slot in ranges]
 
     async def search():
         tried = {candidate.beatmap_id for candidate in found} | blocked
         inspected = 0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10, sock_read=5)) as session:
             fetch = mirrors.aiohttp_fetch(session)
-            for (least, most), slot, text in [(band, slot, query) for band, slot in ranges for query in (rng.choice(tags.QUERIES), "")]:
-                response = await mirrors.search(fetch, "ranked", 0 if text else rng.randrange(4) * 50, 50, least, most, text=text)
-                entries = list(response[1]) if response else []
-                preferred = [e for e in entries if importer.fits_slot(e, slot)]
-                other = [e for e in entries if not importer.fits_slot(e, slot)]
-                rng.shuffle(preferred)
-                rng.shuffle(other)
-                for entry in preferred + other:
-                    if entry["beatmap_id"] in tried or not importer.suitable(entry):
-                        continue
-                    tried.add(entry["beatmap_id"])
-                    inspected += 1
-                    candidate = await inspect(factory, fetch, osu, DUEL_OSU_FOLDER, entry, model)
-                    if candidate is not None:
-                        found.append(candidate)
-                    if inspected >= MAPS_MOST:
-                        return
+            for band, slot in ordered_ranges:
+                if cached_for(slot, aims[slot]) >= CACHED_ENOUGH:
+                    continue
+                for text in (rng.choice(tags.QUERIES), ""):
+                    if cached_for(slot, aims[slot]) >= CACHED_ENOUGH:
+                        break
+                    least, most = band
+                    response = await mirrors.search(fetch, "ranked", 0 if text else rng.randrange(4) * 50, 50, least, most, text=text)
+                    entries = list(response[1]) if response else []
+                    preferred = [e for e in entries if importer.fits_slot(e, slot)]
+                    other = [e for e in entries if not importer.fits_slot(e, slot)]
+                    rng.shuffle(preferred)
+                    rng.shuffle(other)
+                    for entry in preferred + other:
+                        if entry["beatmap_id"] in tried or not importer.suitable(entry):
+                            continue
+                        tried.add(entry["beatmap_id"])
+                        inspected += 1
+                        candidate = await inspect(factory, fetch, osu, DUEL_OSU_FOLDER, entry, model)
+                        if candidate is not None:
+                            found.append(candidate)
+                        if inspected >= MAPS_MOST or cached_for(slot, aims[slot]) >= CACHED_ENOUGH:
+                            if inspected >= MAPS_MOST:
+                                return
+                            break
     try:
         await asyncio.wait_for(search(), SEARCH_SECONDS)
     except asyncio.TimeoutError:

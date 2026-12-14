@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from db.models.duel import Duel, DuelGlicko, DuelLease, DuelParticipant, DuelQueueEntry
 from db.models.player import Player
 from services.duels import glicko, portfolio, states
-from services.duels.rating import VERSION, as_rating, period_of
+from services.duels.rating import VERSION, as_rating, is_uninitialized, period_of
 from services.duels.rules import PARAMETERS, RULES_VERSION
 from services.duels.service import Step
 from utils.timeutils import utcnow
@@ -82,9 +82,13 @@ async def _seekers(session, now: datetime, present: Callable[[int], bool]) -> li
     found = []
     for entry in entries:
         held = ratings.get(entry.player_id)
-        current = as_rating(held, period_of(now)) if held is not None else glicko.Rating()
         seen = await portfolio.observations_of(session, entry.player_id)
-        theta = portfolio.estimate(seen, now).theta if seen else None
+        est = portfolio.estimate(seen, now) if seen else None
+        theta = est.theta if est is not None else None
+        if held is None or is_uninitialized(held):
+            current = glicko.seed_from_theta(est.theta, est.u) if est is not None else glicko.Rating()
+        else:
+            current = as_rating(held, period_of(now))
         calibrating = held is None or held.calibration_count < PARAMETERS["calibration_series"]
         found.append(Seeker(entry.id, entry.player_id, entry.enqueued_at, current.rating, theta, entry.client, calibrating, current.rd))
     return found

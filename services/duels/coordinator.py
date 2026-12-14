@@ -22,7 +22,7 @@ logger = get_logger("duels.coordinator")
 CATALOG_VERSION = "mixed-v2"
 CLOCK_SLACK = 10
 SCORES_GRACE = 90
-FOUND_IN_POOL = 2
+FOUND_IN_POOL = 3
 
 class NotYet(Exception):
     pass

@@ -280,7 +280,7 @@ class SkillModModel:
 
 QUALITY_THRESHOLD = 0.15
 QUALITY_MIN_EACH = 5
-GBDT_WEIGHTS = (0.0, 0.25, 0.40, 0.55, 0.70)
+GBDT_WEIGHTS = (0.0, 0.20, 0.35, 0.50, 0.60, 0.70)
 
 
 @dataclass
@@ -487,8 +487,8 @@ class StackedModel:
         oof_lin, oof_gbdt, oof_targets, oof_weights, oof_truths = [], [], [], [], []
         oof_sets = []
         nm3_offset = 0.0
-        cal_rounds = max(8, min(25, steps // 14))
-        full_rounds = max(10, min(35, steps // 10))
+        cal_rounds = max(12, min(45, steps // 8))
+        full_rounds = max(16, min(55, steps // 6))
         has_oof_gbdt = True
         if len(sets) >= STACK_FOLDS and len(known) >= 12:
             cal_steps = steps if np is not None else max(40, steps // 2)
@@ -956,7 +956,7 @@ async def examples(factory) -> list[Example]:
     return base + extra
 
 def fingerprint(found: list[Example]) -> str:
-    made = hashlib.sha256(b"nm3-calibration-v1;")
+    made = hashlib.sha256(b"kamerton-gbdt-v2;")
     lines = sorted(f"{example.set_id}:{example.year}:{example.own:d}{example.decided:d}{example.feedback_verified:d}:{example.slot}:{example.secondary or ''}:"
                    f"{example.tier or ''}:{','.join(example.reasons)}:"
                    f"{','.join(f'{value:.6f}' for value in seen_vector(example.plain, example.views))}" for example in found)
