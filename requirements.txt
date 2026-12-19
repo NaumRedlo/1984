@@ -7,5 +7,5 @@ python-dotenv==1.2.4
 SQLAlchemy[asyncio]==2.1.10
 Pillow>=13.0.0
 fonttools>=4.69.1
-cryptography>=50.0.2
+cryptography>=51.0.1
 numpy>=2.0.0
